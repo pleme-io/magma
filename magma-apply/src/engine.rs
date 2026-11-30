@@ -257,6 +257,7 @@ pub struct ApplyContext {
     /// dispatch on a call that spawns a process.
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub rpc_guard: Option<Arc<crate::guard::RpcGuard>>,
+    pub variables: BTreeMap<String, serde_json::Value>,
 }
 
 /// Default mutation pace: 1 request/second — GitHub's documented minimum
@@ -344,7 +345,14 @@ impl ApplyContext {
             pacer: build_pacer(DEFAULT_PACE_RPH),
             provider_factory: Arc::new(GrpcProviderFactory),
             rpc_guard: None,
+            variables: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_variables(mut self, values: BTreeMap<String, serde_json::Value>) -> Self {
+        self.variables = values;
+        self
     }
 
     #[must_use]
@@ -1119,6 +1127,7 @@ pub async fn run_plan_with_providers_resumable(
             sm_insert(&mut state_map, &r.address, &inst.attributes);
         }
     }
+    magma_config::insert_variables_into_resolution_map(&mut state_map, &ctx.variables);
 
     // DECLARED names, from this plan. A composite import id like
     // `<repo>:<label>` needs the parent's real name, and for a parent this

@@ -120,6 +120,17 @@ pub enum ConfigError {
     /// invalid.
     #[error(transparent)]
     Resource(#[from] ResourceError),
+    #[error("variable `{name}` is declared with no default and no value was supplied for it")]
+    MissingVariable { name: String },
+    #[error(
+        "a value was supplied for variable `{name}`, which this configuration does not \
+         declare; declare it in a `variable` block or remove the supplied value"
+    )]
+    UndeclaredVariable { name: String },
+    #[error("`{reference}` names variable `{name}`, which this configuration does not declare")]
+    UndeclaredVariableReference { name: String, reference: String },
+    #[error("the value supplied for variable `{name}` is not convertible to type `{expected}`")]
+    VariableType { name: String, expected: String },
     /// [`Config::from_resources`] was handed an address the Terraform
     /// JSON container structurally cannot hold — see that method's doc.
     #[error(
@@ -189,6 +200,14 @@ pub struct Config {
     pub data: HashMap<String, HashMap<String, serde_json::Value>>,
     #[serde(default, rename = "output")]
     pub outputs: HashMap<String, OutputDecl>,
+    #[serde(
+        default,
+        rename = "variable",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub variables: BTreeMap<String, VariableDecl>,
+    #[serde(skip)]
+    bound_variables: Option<BTreeMap<String, serde_json::Value>>,
     /// Module calls — we don't process module SOURCES (Pangea Ruby owns
     /// module expansion), but module BLOCKS in rendered JSON are still
     /// represented for graph + output tracking.
@@ -453,6 +472,21 @@ mod provider_blocks {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariableDecl {
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub type_constraint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nullable: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputDecl {
     pub value: serde_json::Value,
@@ -470,6 +504,81 @@ impl Config {
         let config: Self = serde_json::from_value(v).map_err(ConfigError::from)?;
         config.moves()?;
         Ok(config)
+    }
+
+    pub fn bind_variables(
+        mut self,
+        supplied: BTreeMap<String, serde_json::Value>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(name) = supplied.keys().find(|n| !self.variables.contains_key(*n)) {
+            return Err(ConfigError::UndeclaredVariable { name: name.clone() });
+        }
+        self.check_variable_references()?;
+        let mut bound = BTreeMap::new();
+        for (name, value) in supplied {
+            let decl = &self.variables[&name];
+            let converted = convert_variable(&name, decl.type_constraint.as_deref(), value)?;
+            bound.insert(name, converted);
+        }
+        self.bound_variables = Some(bound);
+        self.variable_values()?;
+        Ok(self)
+    }
+
+    pub fn variable_values(&self) -> Result<BTreeMap<String, serde_json::Value>, ConfigError> {
+        let bound = self.bound_variables.as_ref();
+        self.variables
+            .iter()
+            .map(|(name, decl)| {
+                bound
+                    .and_then(|b| b.get(name))
+                    .or(decl.default.as_ref())
+                    .cloned()
+                    .map(|v| (name.clone(), v))
+                    .ok_or_else(|| ConfigError::MissingVariable { name: name.clone() })
+            })
+            .collect()
+    }
+
+    pub fn sensitive_variables(&self) -> std::collections::BTreeSet<String> {
+        self.variables
+            .iter()
+            .filter(|(_, d)| d.sensitive)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    pub fn resolution_map(
+        &self,
+        state: &State,
+    ) -> Result<HashMap<String, serde_json::Value>, ConfigError> {
+        let mut map = state_resolution_map(state);
+        insert_variables_into_resolution_map(&mut map, &self.variable_values()?);
+        Ok(map)
+    }
+
+    fn check_variable_references(&self) -> Result<(), ConfigError> {
+        let bodies = self
+            .resources
+            .values()
+            .chain(self.data.values())
+            .flat_map(HashMap::values)
+            .chain(self.outputs.values().map(|o| &o.value))
+            .chain(self.modules.values());
+        for body in bodies {
+            for reference in collect_refs(body) {
+                if let Some(rest) = reference.strip_prefix("var.") {
+                    let name = rest.split(['.', '[']).next().unwrap_or(rest).to_string();
+                    if !self.variables.contains_key(&name) {
+                        return Err(ConfigError::UndeclaredVariableReference {
+                            name,
+                            reference: format!("${{{reference}}}"),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The typed `moved` blocks. Each `to` must be a resource this
@@ -1230,6 +1339,57 @@ pub fn insert_into_resolution_map(
         if let serde_json::Value::Object(by_name) = entry {
             by_name.insert(address.name.clone(), attributes.clone());
         }
+    }
+}
+
+pub fn insert_variables_into_resolution_map(
+    map: &mut HashMap<String, serde_json::Value>,
+    values: &BTreeMap<String, serde_json::Value>,
+) {
+    if values.is_empty() {
+        return;
+    }
+    map.insert(
+        "var".to_string(),
+        serde_json::Value::Object(values.clone().into_iter().collect()),
+    );
+}
+
+fn convert_variable(
+    name: &str,
+    type_constraint: Option<&str>,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, ConfigError> {
+    use serde_json::Value;
+    let refuse = |expected: &str| ConfigError::VariableType {
+        name: name.to_string(),
+        expected: expected.to_string(),
+    };
+    let wanted = type_constraint.map(|t| {
+        t.trim()
+            .trim_start_matches("${")
+            .trim_end_matches('}')
+            .trim()
+            .to_string()
+    });
+    match (wanted.as_deref(), value) {
+        (_, Value::Null) => Ok(Value::Null),
+        (Some("string"), Value::String(s)) => Ok(Value::String(s)),
+        (Some("string"), Value::Number(n)) => Ok(Value::String(n.to_string())),
+        (Some("string"), Value::Bool(b)) => Ok(Value::String(b.to_string())),
+        (Some("string"), _) => Err(refuse("string")),
+        (Some("number"), Value::Number(n)) => Ok(Value::Number(n)),
+        (Some("number"), Value::String(s)) => s
+            .trim()
+            .parse::<serde_json::Number>()
+            .map(Value::Number)
+            .map_err(|_| refuse("number")),
+        (Some("number"), _) => Err(refuse("number")),
+        (Some("bool"), Value::Bool(b)) => Ok(Value::Bool(b)),
+        (Some("bool"), Value::String(s)) if s == "true" => Ok(Value::Bool(true)),
+        (Some("bool"), Value::String(s)) if s == "false" => Ok(Value::Bool(false)),
+        (Some("bool"), _) => Err(refuse("bool")),
+        (_, other) => Ok(other),
     }
 }
 

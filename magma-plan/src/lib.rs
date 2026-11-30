@@ -358,7 +358,7 @@ pub fn plan(config: &Config, state: &State) -> Result<Plan, PlanError> {
     // it against already-applied state before diffing) — comparing the
     // literal string to the concrete value already in state made every
     // resource with a cross-reference unconditionally report drift.
-    let state_map = magma_config::state_resolution_map(state);
+    let state_map = config.resolution_map(state)?;
 
     // Update: in both. Compare only the CONFIG-DECLARED attribute set.
     // `before` (state) is the full provider-schema-shaped attribute set,
