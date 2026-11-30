@@ -16,11 +16,19 @@
 //!
 //! Gated behind `workspace-laws`.
 
-use magma_apply::run_plan;
+use magma_apply::{ApplyError, ApplyOutcome, run_plan_with_variables};
 use magma_config::Config;
 use magma_plan::plan;
 use magma_state::empty_state;
 use magma_types::Action;
+
+fn apply(
+    cfg: &Config,
+    plan: &magma_types::Plan,
+    state: &mut magma_types::State,
+) -> Result<ApplyOutcome, ApplyError> {
+    run_plan_with_variables(plan, state, &cfg.variable_values().unwrap_or_default())
+}
 
 // ── Law 1: plan(cfg, empty_state) is deterministic ────────────────
 
@@ -46,7 +54,7 @@ pub fn assert_plan_deterministic(cfg: &Config) {
 pub fn assert_apply_converges(cfg: &Config) {
     let mut state = empty_state();
     let p1 = plan(cfg, &state).expect("initial plan failed");
-    let outcome = run_plan(&p1, &mut state).expect("apply failed");
+    let outcome = apply(cfg, &p1, &mut state).expect("apply failed");
     assert!(
         outcome.failed.is_empty(),
         "Workspace law violated: apply produced {} failures — {:?}",
@@ -98,7 +106,7 @@ pub fn assert_apply_converges(cfg: &Config) {
 pub fn assert_destroy_round_trip(cfg: &Config) {
     let mut state = empty_state();
     let p_apply = plan(cfg, &state).expect("apply plan failed");
-    let _ = run_plan(&p_apply, &mut state).expect("apply run failed");
+    let _ = apply(cfg, &p_apply, &mut state).expect("apply run failed");
     let before_count = state.resources.len();
 
     // Now plan against empty config + populated state.
@@ -115,7 +123,7 @@ pub fn assert_destroy_round_trip(cfg: &Config) {
         destroys, before_count,
     );
 
-    let _ = run_plan(&p_destroy, &mut state).expect("destroy run failed");
+    let _ = apply(&empty_cfg, &p_destroy, &mut state).expect("destroy run failed");
     assert!(
         state.resources.is_empty(),
         "Workspace law violated: destroy didn't empty state — {} resources remain",
@@ -133,7 +141,7 @@ pub fn assert_apply_enumerates_all_changes(cfg: &Config) {
     let mut state = empty_state();
     let p = plan(cfg, &state).expect("plan failed");
     let expected = p.resource_changes.len();
-    let outcome = run_plan(&p, &mut state).expect("apply failed");
+    let outcome = apply(cfg, &p, &mut state).expect("apply failed");
     let visible = outcome.applied.len() + outcome.failed.len();
     assert_eq!(
         visible,
@@ -155,7 +163,7 @@ pub fn assert_apply_bumps_serial(cfg: &Config) {
     if p.resource_changes.is_empty() {
         return; // vacuously satisfied
     }
-    let _ = run_plan(&p, &mut state).expect("apply failed");
+    let _ = apply(cfg, &p, &mut state).expect("apply failed");
     assert!(
         state.serial > before,
         "Workspace law violated: apply with {} changes didn't bump serial (was {before}, still {})",

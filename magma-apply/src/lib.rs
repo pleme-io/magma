@@ -161,6 +161,14 @@ pub struct FailedChange {
 /// downstream consumers (chains, MCP `magma_apply`, CLI `magma apply`)
 /// invoke this function directly with typed values.
 pub fn run_plan(plan: &Plan, state: &mut State) -> Result<ApplyOutcome, ApplyError> {
+    run_plan_with_variables(plan, state, &std::collections::BTreeMap::new())
+}
+
+pub fn run_plan_with_variables(
+    plan: &Plan,
+    state: &mut State,
+    variables: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<ApplyOutcome, ApplyError> {
     let started_at = Utc::now();
     let mut applied = Vec::new();
     let mut failed = Vec::new();
@@ -181,6 +189,7 @@ pub fn run_plan(plan: &Plan, state: &mut State) -> Result<ApplyOutcome, ApplyErr
     // drift, breaking the apply-convergence law
     // (`magma-test-laws::assert_apply_converges`).
     let mut state_map = magma_config::state_resolution_map(state);
+    magma_config::insert_variables_into_resolution_map(&mut state_map, variables);
 
     // NoOp changes need no resolution or ordering — apply them first,
     // in plan order (unchanged behavior; mirrors
