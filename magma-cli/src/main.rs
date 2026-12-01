@@ -266,6 +266,36 @@ enum Command {
     /// attests the gem closure with BLAKE3.
     #[command(subcommand)]
     Rubygems(RubygemsCommand),
+
+    #[command(
+        subcommand,
+        about = "Provider plugins, read through the plugin protocol"
+    )]
+    Providers(ProvidersCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum ProvidersCommand {
+    #[command(
+        about = "Print GetProviderSchema in the `providers schema -json` shape",
+        long_about = "Spawn each provider binary through magma's plugin client, ask GetProviderSchema, and print the answers as one `providers schema -json` document on stdout. PROVIDER is a name (aws), namespace/name, a full source address, or SOURCE=BINARY. Names resolve under <dir>/.terraform/providers and $MAGMA_PROVIDER_DIR. A provider that cannot be resolved or read is refused alone: a JSON line on stderr, exit 1, the others still printed."
+    )]
+    Schema(ProvidersSchemaArgs),
+}
+
+#[derive(Args, Debug)]
+struct ProvidersSchemaArgs {
+    #[arg(
+        value_name = "PROVIDER",
+        help = "name, namespace/name, source address, or SOURCE=BINARY"
+    )]
+    providers: Vec<String>,
+    #[arg(
+        long,
+        default_value = ".",
+        help = "workspace whose .terraform/providers is searched"
+    )]
+    dir: PathBuf,
 }
 
 #[derive(Subcommand, Debug)]
@@ -545,6 +575,7 @@ fn main() -> ExitCode {
                 .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
@@ -608,7 +639,40 @@ async fn run(cli: Cli, invoke: InvokeMode, output: OutputMode, tf_env: TfEnv) ->
         Command::Split(args) => cmd_split(args).await,
         Command::Merge(args) => cmd_merge(args).await,
         Command::Rubygems(cmd) => cmd_rubygems(cmd).await,
+        Command::Providers(ProvidersCommand::Schema(args)) => cmd_providers_schema(args).await,
     }
+}
+
+async fn cmd_providers_schema(args: ProvidersSchemaArgs) -> Result<u8> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut refused = Vec::new();
+    for spec in &args.providers {
+        let fetched = match magma::providers::resolve_provider(spec, &args.dir) {
+            Err(e) => Err(e.to_string()),
+            Ok((source, _)) if found.contains_key(&source) => {
+                Err(format!("duplicate provider source {source}"))
+            }
+            Ok((source, binary)) => magma::plugin::schema_json::fetch(&binary)
+                .await
+                .map(|blocks| (source, blocks))
+                .map_err(|e| e.to_string()),
+        };
+        match fetched {
+            Ok((source, blocks)) => {
+                found.insert(source, blocks);
+            }
+            Err(reason) => refused.push(serde_json::json!({
+                "provider": spec,
+                "refused": reason,
+            })),
+        }
+    }
+    let doc = magma::plugin::schema_json::document(&found)?;
+    println!("{}", serde_json::to_string_pretty(&doc)?);
+    for r in &refused {
+        eprintln!("{r}");
+    }
+    Ok(u8::from(!refused.is_empty()))
 }
 
 async fn cmd_rubygems(cmd: RubygemsCommand) -> Result<u8> {
@@ -790,7 +854,7 @@ fn cmd_capabilities() -> Result<u8> {
             "validate", "console",
             // Native magma additions:
             "mcp", "daemon", "watch", "attest", "config", "flow",
-            "capabilities",
+            "capabilities", "providers schema",
         ],
         "interfaces": {
             "drop_in_cli":   { "argv0_modes": ["terraform", "tofu", "magma"] },

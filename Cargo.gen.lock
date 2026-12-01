@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "6331c7f3e09a70f396d390bd19f8c254a0a0465f7ef8ec35c301b797a9eec92c",
+  "cargo_lock_sha256": "172a9fa5523abb019a97bda766bffa26917b02250c58a2a0ab70fb2881e55248",
   "manifest_sha256": {
     "Cargo.toml": "3f0c7c6d71866b4e7568ddb47ec6b07aa2bd73ef7d0cae9b0923ade3ae17d638",
     "magma-apply/Cargo.toml": "b430e139a860f97518791bfaf3bedfebeedb965d68431c88fab9e21cd2229d78",
@@ -9,7 +9,7 @@
     "magma-backend/Cargo.toml": "f959a5d6afde8eb5a278806cdc26130c639e97fa8db01875efc01d32d3e06706",
     "magma-budget/Cargo.toml": "252038c4c971b60e3202bfe667db9f752fc86545da907f35859a603b8feb053f",
     "magma-bundle/Cargo.toml": "c5aefcab3601a6e7e7feffee314874ae0e1e84b9aea2b18c7298887a6d0e2d41",
-    "magma-cli/Cargo.toml": "f7ca478f446e9f012ac44c2e3639e5fa82a2a4cabb8d8f7d704c6f4a14fc2b22",
+    "magma-cli/Cargo.toml": "6800f4b9652e4e169833659ce60d35b001b744fc9575bedda9ca8bd1c8af5704",
     "magma-config/Cargo.toml": "395a5be3b66631f93e317b27a923cbf3ad302d25e6fad09ccb2503a0d3fe1c00",
     "magma-controller/Cargo.toml": "29daeb72b43c53c0e6157e34ea7b88709a0455bade2fb6c6ee0c99cfc562550a",
     "magma-converge/Cargo.toml": "f787a4df0ec30e499809e78f77a47b813b1f0c68bb757f16bd252e7aeead59ad",

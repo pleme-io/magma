@@ -103,12 +103,22 @@ pub fn block5_implied_type(block: &tfplugin5::schema::Block) -> Result<CtyType, 
     block_implied_type(&block5_to_v6(block))
 }
 
+pub fn schema5_to_v6(s: &tfplugin5::Schema) -> magma_protocol::tfplugin6::Schema {
+    magma_protocol::tfplugin6::Schema {
+        version: s.version,
+        block: s.block.as_ref().map(block5_to_v6),
+    }
+}
+
 fn block5_to_v6(b: &tfplugin5::schema::Block) -> Block {
     Block {
         version: b.version,
         attributes: b.attributes.iter().map(attr5_to_v6).collect(),
         block_types: b.block_types.iter().map(nb5_to_v6).collect(),
-        ..Default::default()
+        description: b.description.clone(),
+        description_kind: b.description_kind,
+        deprecated: b.deprecated,
+        deprecation_message: b.deprecation_message.clone(),
     }
 }
 
@@ -116,8 +126,16 @@ fn attr5_to_v6(a: &tfplugin5::schema::Attribute) -> Attribute {
     Attribute {
         name: a.name.clone(),
         r#type: a.r#type.clone(),
-        nested_type: None, // v5 attributes have no nested_type
-        ..Default::default()
+        nested_type: None,
+        description: a.description.clone(),
+        required: a.required,
+        optional: a.optional,
+        computed: a.computed,
+        sensitive: a.sensitive,
+        description_kind: a.description_kind,
+        deprecated: a.deprecated,
+        write_only: a.write_only,
+        deprecation_message: a.deprecation_message.clone(),
     }
 }
 
@@ -125,8 +143,9 @@ fn nb5_to_v6(nb: &tfplugin5::schema::NestedBlock) -> NestedBlock {
     NestedBlock {
         type_name: nb.type_name.clone(),
         block: nb.block.as_ref().map(block5_to_v6),
-        nesting: nb.nesting, // NestingMode i32 values match across v5/v6
-        ..Default::default()
+        nesting: nb.nesting,
+        min_items: nb.min_items,
+        max_items: nb.max_items,
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name        = "magma-cli"
-description = "magma — CLI binary. magma <init|plan|apply|destroy|state|import|workspace|output|show|refresh|taint|force-unlock|get|fmt|validate|console>."
+description = "magma — CLI binary. magma <init|plan|apply|destroy|state|import|workspace|output|show|refresh|taint|force-unlock|get|fmt|validate|console|providers>."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -67,4 +67,7 @@ tracing-subscriber  = { workspace = true }
 anyhow              = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+tempfile              = { workspace = true }
+magma-cty             = { workspace = true }
+magma-provider-api    = { workspace = true }
+magma-provider-random = { workspace = true }

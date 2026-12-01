@@ -72,6 +72,45 @@ pub fn locate_provider(
         })
 }
 
+pub const DEFAULT_REGISTRY: &str = "registry.terraform.io";
+pub const DEFAULT_NAMESPACE: &str = "hashicorp";
+
+pub fn resolve_provider(
+    spec: &str,
+    workspace: &Path,
+) -> Result<(String, PathBuf), ProviderLocateError> {
+    if let Some((source, binary)) = spec.split_once('=') {
+        let binary = PathBuf::from(binary);
+        if !binary.is_file() {
+            return Err(ProviderLocateError::NotFound {
+                name: source.to_string(),
+                root: binary,
+            });
+        }
+        return Ok((source.to_string(), binary));
+    }
+    let segments: Vec<&str> = spec.split('/').collect();
+    let name = segments.last().copied().unwrap_or(spec);
+    let binary = locate_provider(workspace, name)?;
+    let source = match segments.as_slice() {
+        [_, _, _] => spec.to_string(),
+        _ => match (registry_source_of(&binary, name), segments.as_slice()) {
+            (Some(found), _) => found,
+            (None, [ns, n]) => format!("{DEFAULT_REGISTRY}/{ns}/{n}"),
+            (None, _) => format!("{DEFAULT_REGISTRY}/{DEFAULT_NAMESPACE}/{name}"),
+        },
+    };
+    Ok((source, binary))
+}
+
+fn registry_source_of(binary: &Path, name: &str) -> Option<String> {
+    let mut up = binary.ancestors().skip(3);
+    let name_dir = up.next()?.file_name()?.to_str()?;
+    let ns = up.next()?.file_name()?.to_str()?;
+    let host = up.next()?.file_name()?.to_str()?;
+    (name_dir == name && host.contains('.')).then(|| format!("{host}/{ns}/{name}"))
+}
+
 /// Bounded recursive walk collecting files whose name is exactly `exact`
 /// or starts with `prefix` (the `_v<version>` form).
 ///
@@ -176,5 +215,50 @@ mod tests {
             got.to_string_lossy()
                 .contains("terraform-provider-github_v6.2.1")
         );
+    }
+
+    #[test]
+    fn resolve_reads_the_source_from_the_registry_layout() {
+        let td = TempDir::new().unwrap();
+        let ws = td.path();
+        let bin = ws.join(".terraform/providers/registry.terraform.io/tailscale/tailscale/0.24.0/darwin_arm64/terraform-provider-tailscale_0.24.0");
+        touch(&bin);
+        assert_eq!(
+            resolve_provider("tailscale", ws).unwrap(),
+            ("registry.terraform.io/tailscale/tailscale".to_string(), bin)
+        );
+    }
+
+    #[test]
+    fn resolve_defaults_a_bare_name_outside_the_layout_to_hashicorp() {
+        let td = TempDir::new().unwrap();
+        let ws = td.path();
+        let bin = ws.join(".terraform/providers/terraform-provider-null_v3.2.4_x5");
+        touch(&bin);
+        assert_eq!(
+            resolve_provider("null", ws).unwrap().0,
+            "registry.terraform.io/hashicorp/null"
+        );
+        assert_eq!(
+            resolve_provider("example.com/acme/null", ws).unwrap().0,
+            "example.com/acme/null"
+        );
+    }
+
+    #[test]
+    fn resolve_takes_an_explicit_source_and_binary() {
+        let td = TempDir::new().unwrap();
+        let bin = td.path().join("p");
+        touch(&bin);
+        let spec = format!("example.com/acme/p={}", bin.display());
+        assert_eq!(
+            resolve_provider(&spec, td.path()).unwrap(),
+            ("example.com/acme/p".to_string(), bin)
+        );
+        let missing = format!("example.com/acme/p={}", td.path().join("absent").display());
+        assert!(matches!(
+            resolve_provider(&missing, td.path()),
+            Err(ProviderLocateError::NotFound { .. })
+        ));
     }
 }

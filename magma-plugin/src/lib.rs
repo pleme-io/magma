@@ -58,6 +58,8 @@ pub mod schema;
 /// channel, speaking `magma-cty` values. The layer that makes apply real.
 pub mod provider;
 
+pub mod schema_json;
+
 // The proactive import-prepass path: a free-function `ImportResourceState`
 // RPC over a re-exported tonic `Channel`. Coexists with the engine's
 // reactive on-conflict import (`provider::ProviderConn::import_resource_state`)

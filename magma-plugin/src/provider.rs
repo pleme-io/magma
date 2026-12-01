@@ -64,6 +64,13 @@ fn client_caps_v5() -> Option<tfplugin5::ClientCapabilities> {
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchemaBlocks {
+    pub provider: Option<tfplugin6::Schema>,
+    pub resources: BTreeMap<String, tfplugin6::Schema>,
+    pub data_sources: BTreeMap<String, tfplugin6::Schema>,
+}
+
 /// A connected provider — the protocol-matched client over a dialed channel.
 pub struct ProviderConn {
     client: Client,
@@ -225,6 +232,34 @@ impl ProviderConn {
     /// `GetProviderSchema` (v6) / `GetSchema` (v5) → provider-config +
     /// per-resource implied types.
     pub async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError> {
+        let blocks = self.get_schema_blocks().await?;
+        let provider_config = match blocks.provider.and_then(|s| s.block) {
+            Some(b) => schema::block_implied_type(&b)?,
+            None => CtyType::Object(BTreeMap::new()),
+        };
+        let mut resources = BTreeMap::new();
+        let mut resource_versions = BTreeMap::new();
+        for (name, sch) in blocks.resources {
+            resource_versions.insert(name.clone(), sch.version);
+            if let Some(b) = sch.block {
+                resources.insert(name, schema::block_implied_type(&b)?);
+            }
+        }
+        let mut data_sources = BTreeMap::new();
+        for (name, sch) in blocks.data_sources {
+            if let Some(b) = sch.block {
+                data_sources.insert(name, schema::block_implied_type(&b)?);
+            }
+        }
+        Ok(ProviderSchema {
+            provider_config,
+            resources,
+            data_sources,
+            resource_versions,
+        })
+    }
+
+    pub async fn get_schema_blocks(&mut self) -> Result<SchemaBlocks, ProviderError> {
         let budget = self.budgets.budget(Rpc::GetSchema);
         bounded(Rpc::GetSchema, "provider", budget, async {
             match &mut self.client {
@@ -235,33 +270,10 @@ impl ProviderConn {
                         .map_err(transport)?
                         .into_inner();
                     check_diags(resp.diagnostics.iter().map(diag6))?;
-                    let provider_config = match resp.provider.and_then(|s| s.block) {
-                        Some(b) => schema::block_implied_type(&b)?,
-                        None => CtyType::Object(BTreeMap::new()),
-                    };
-                    let mut resources = BTreeMap::new();
-                    let mut resource_versions = BTreeMap::new();
-                    for (name, sch) in resp.resource_schemas {
-                        // Capture the schema version regardless of whether the
-                        // block parses, so a resource_version() lookup is never
-                        // silently missing for a type whose implied type failed
-                        // to decode.
-                        resource_versions.insert(name.clone(), sch.version);
-                        if let Some(b) = sch.block {
-                            resources.insert(name, schema::block_implied_type(&b)?);
-                        }
-                    }
-                    let mut data_sources = BTreeMap::new();
-                    for (name, sch) in resp.data_source_schemas {
-                        if let Some(b) = sch.block {
-                            data_sources.insert(name, schema::block_implied_type(&b)?);
-                        }
-                    }
-                    Ok(ProviderSchema {
-                        provider_config,
-                        resources,
-                        data_sources,
-                        resource_versions,
+                    Ok(SchemaBlocks {
+                        provider: resp.provider,
+                        resources: resp.resource_schemas.into_iter().collect(),
+                        data_sources: resp.data_source_schemas.into_iter().collect(),
                     })
                 }
                 Client::V5(c) => {
@@ -271,29 +283,15 @@ impl ProviderConn {
                         .map_err(transport)?
                         .into_inner();
                     check_diags(resp.diagnostics.iter().map(diag5))?;
-                    let provider_config = match resp.provider.and_then(|s| s.block) {
-                        Some(b) => schema::block5_implied_type(&b)?,
-                        None => CtyType::Object(BTreeMap::new()),
+                    let lift = |m: std::collections::HashMap<String, tfplugin5::Schema>| {
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), schema::schema5_to_v6(v)))
+                            .collect()
                     };
-                    let mut resources = BTreeMap::new();
-                    let mut resource_versions = BTreeMap::new();
-                    for (name, sch) in resp.resource_schemas {
-                        resource_versions.insert(name.clone(), sch.version);
-                        if let Some(b) = sch.block {
-                            resources.insert(name, schema::block5_implied_type(&b)?);
-                        }
-                    }
-                    let mut data_sources = BTreeMap::new();
-                    for (name, sch) in resp.data_source_schemas {
-                        if let Some(b) = sch.block {
-                            data_sources.insert(name, schema::block5_implied_type(&b)?);
-                        }
-                    }
-                    Ok(ProviderSchema {
-                        provider_config,
-                        resources,
-                        data_sources,
-                        resource_versions,
+                    Ok(SchemaBlocks {
+                        provider: resp.provider.as_ref().map(schema::schema5_to_v6),
+                        resources: lift(resp.resource_schemas),
+                        data_sources: lift(resp.data_source_schemas),
                     })
                 }
             }
