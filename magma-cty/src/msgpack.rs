@@ -11,7 +11,7 @@
 //! | string             | str |
 //! | list / set / tuple | array |
 //! | map / object       | map (string keys) |
-//! | dynamic            | 2-array `[bin(type-json), bin(value-msgpack)]` |
+//! | dynamic            | 2-array `[bin(type-json), value]`, the value inline under its type |
 //!
 //! Encoding is **type-driven**: the [`CtyType`] decides the shape, so a
 //! `CtyValue` round-trips iff decoded under the same type — exactly the
@@ -112,12 +112,13 @@ fn to_rmpv(value: &CtyValue, ty: &CtyType) -> Result<R, CtyError> {
             _ => Err(mismatch("object", value)),
         },
         CtyType::DynamicPseudoType => {
-            // Self-describing wrapper: [bin(type-json), bin(value-msgpack)].
             let concrete = infer_type(value)?;
             let type_json = serde_json::to_vec(&concrete.to_json())
                 .map_err(|e| CtyError::Encode(format!("dynamic type json: {e}")))?;
-            let val_bytes = marshal(value, &concrete)?;
-            Ok(R::Array(vec![R::Binary(type_json), R::Binary(val_bytes)]))
+            Ok(R::Array(vec![
+                R::Binary(type_json),
+                to_rmpv(value, &concrete)?,
+            ]))
         }
     }
 }
@@ -186,10 +187,10 @@ fn from_rmpv(rv: &R, ty: &CtyType) -> Result<CtyValue, CtyError> {
             let type_json: serde_json::Value = serde_json::from_slice(type_bytes)
                 .map_err(|e| CtyError::Decode(format!("dynamic type json: {e}")))?;
             let concrete = CtyType::from_json(&type_json)?;
-            let val_bytes = arr[1]
-                .as_slice()
-                .ok_or_else(|| CtyError::Decode("dynamic value not bin".into()))?;
-            unmarshal(val_bytes, &concrete)
+            match &arr[1] {
+                R::Binary(legacy) => unmarshal(legacy, &concrete),
+                inline => from_rmpv(inline, &concrete),
+            }
         }
     }
 }

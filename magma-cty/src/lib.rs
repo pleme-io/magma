@@ -221,6 +221,45 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_encodes_its_value_inline_as_go_cty_does() {
+        let mut want = vec![0x92, 0xc4, 0x08];
+        want.extend_from_slice(b"\"string\"");
+        want.extend_from_slice(&[0xa1, b'a']);
+        assert_eq!(
+            marshal(&CtyValue::string("a"), &CtyType::DynamicPseudoType).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn dynamic_object_from_a_provider_decodes() {
+        let ty_json = br#"["object",{"kind":"string"}]"#;
+        let mut wire = vec![0x92, 0xc4, ty_json.len() as u8];
+        wire.extend_from_slice(ty_json);
+        wire.extend_from_slice(&[0x81, 0xa4]);
+        wire.extend_from_slice(b"kind");
+        wire.extend_from_slice(&[0xa8]);
+        wire.extend_from_slice(b"NodePool");
+        let v = unmarshal(&wire, &CtyType::DynamicPseudoType).unwrap();
+        assert_eq!(
+            v,
+            CtyValue::object([("kind".into(), CtyValue::string("NodePool"))])
+        );
+        assert_eq!(marshal(&v, &CtyType::DynamicPseudoType).unwrap(), wire);
+    }
+
+    #[test]
+    fn dynamic_in_the_earlier_bin_wrapped_form_still_decodes() {
+        let mut wire = vec![0x92, 0xc4, 0x08];
+        wire.extend_from_slice(b"\"string\"");
+        wire.extend_from_slice(&[0xc4, 0x02, 0xa1, b'a']);
+        assert_eq!(
+            unmarshal(&wire, &CtyType::DynamicPseudoType).unwrap(),
+            CtyValue::string("a")
+        );
+    }
+
+    #[test]
     fn type_json_roundtrips() {
         let ty = CtyType::object([
             ("a".into(), CtyType::String),
