@@ -4798,7 +4798,7 @@ mod tests {
                 "breathe_token",
                 serde_json::json!({ "repository": "breathe", "secret_name": "TOKEN" })
             )),
-            Some("breathe:TOKEN".to_string())
+            Some("breathe/TOKEN".to_string())
         );
         assert_eq!(
             natural_import_id(&mk(

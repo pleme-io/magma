@@ -117,7 +117,7 @@ pub const CATALOG: &[NaturalIdRule] = &[
             IdPart::ParentName("repository"),
             IdPart::Attr("secret_name"),
         ],
-        sep: ':',
+        sep: '/',
     },
     NaturalIdRule {
         resource_type: "github_actions_variable",
@@ -669,7 +669,7 @@ mod tests {
                         "secret_name": "TOKEN"
                     })
                 },
-                expect: "tag-forge:TOKEN",
+                expect: "tag-forge/TOKEN",
             },
             Row {
                 ty: "github_actions_variable",
