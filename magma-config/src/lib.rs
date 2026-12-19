@@ -2930,7 +2930,10 @@ mod module_scoped_tests {
 
     fn flattened() -> Config {
         Config::from_json(json!({
-            "resource": {"random_id": {"root": {"byte_length": 4}}},
+            "resource": {
+                "random_id": {"a": {"byte_length": 4}},
+                "random_string": {"top": {"length": 4, "keepers": {"seed": "${random_id.a.hex}"}}}
+            },
             "module_scoped": {
                 "module.app": {"resource": {"random_id": {"a": {"byte_length": 8}}}},
                 "module.app.module.db": {
@@ -2957,7 +2960,8 @@ mod module_scoped_tests {
                 "module.app.module.db.data.external.q",
                 "module.app.module.db.random_string.b",
                 "module.app.random_id.a",
-                "random_id.root",
+                "random_id.a",
+                "random_string.top",
             ]
         );
         let b = c
@@ -2981,7 +2985,12 @@ mod module_scoped_tests {
             "module.app.module.db.random_string.b".into(),
             "module.app.random_id.a".into()
         )));
-        assert!(edges.iter().all(|(_, d)| d != "random_id.root"));
+        assert!(edges.contains(&("random_string.top".into(), "random_id.a".into())));
+        assert!(!edges.contains(&(
+            "module.app.module.db.random_string.b".into(),
+            "random_id.a".into()
+        )));
+        assert!(!edges.contains(&("random_string.top".into(), "module.app.random_id.a".into())));
     }
 
     #[test]
