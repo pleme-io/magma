@@ -1325,10 +1325,8 @@ pub async fn run_plan_with_providers_resumable(
     // no-op reported as success.
     let pending: Vec<&ResourceChange> = cursor.frontier(reals.iter().copied());
 
-    let by_key: HashMap<(String, String), &ResourceChange> = pending
-        .iter()
-        .map(|c| ((c.address.type_id.0.clone(), c.address.name.clone()), *c))
-        .collect();
+    let by_key: HashMap<ResourceAddress, &ResourceChange> =
+        pending.iter().map(|c| (c.address.clone(), *c)).collect();
 
     // Edges from BOTH interpolation references and declared `depends_on`
     // — see `build_change_graph`, which the structural engine in `lib.rs`
@@ -1381,8 +1379,7 @@ pub async fn run_plan_with_providers_resumable(
                 out_of_quantum = true;
                 break 'waves;
             }
-            let key = (addr.type_id.0.clone(), addr.name.clone());
-            let Some(change) = by_key.get(&key).copied() else {
+            let Some(change) = by_key.get(addr).copied() else {
                 continue;
             };
             // ★ magma never mints a twin — the probe refusal gate. A
@@ -3911,33 +3908,23 @@ fn sm_insert(
     addr: &ResourceAddress,
     attrs: &serde_json::Value,
 ) {
-    let entry = sm
-        .entry(addr.type_id.0.clone())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let serde_json::Value::Object(map) = entry {
-        map.insert(addr.name.clone(), attrs.clone());
-    }
+    let managed = ResourceAddress {
+        kind: ResourceKind::Managed,
+        ..addr.clone()
+    };
+    magma_config::insert_into_resolution_map(sm, &managed, attrs);
 }
 
-/// Insert a data-source result under the `data` head, so a reference like
-/// `${data.cloudflare_zones.z.result[0].id}` (head = `data`) resolves — distinct
-/// from `sm_insert`'s `type → name` shape for managed resources.
 fn sm_insert_data(
     sm: &mut HashMap<String, serde_json::Value>,
     addr: &ResourceAddress,
     attrs: &serde_json::Value,
 ) {
-    let data = sm
-        .entry("data".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let serde_json::Value::Object(by_type) = data {
-        let t = by_type
-            .entry(addr.type_id.0.clone())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if let serde_json::Value::Object(by_name) = t {
-            by_name.insert(addr.name.clone(), attrs.clone());
-        }
-    }
+    let data = ResourceAddress {
+        kind: ResourceKind::Data,
+        ..addr.clone()
+    };
+    magma_config::insert_into_resolution_map(sm, &data, attrs);
 }
 
 /// Evaluate one data source: encode its config against the DATA-SOURCE schema,

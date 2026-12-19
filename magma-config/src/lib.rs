@@ -238,6 +238,16 @@ pub struct Config {
     /// Read through [`Config::moves`], which types and validates them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moved: Vec<MovedBlock>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_scoped: BTreeMap<String, ModuleTables>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModuleTables {
+    #[serde(default, rename = "resource")]
+    pub resources: HashMap<String, HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub data: HashMap<String, HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +512,16 @@ impl Config {
     /// `tofu show -json` both emit.
     pub fn from_json(v: serde_json::Value) -> Result<Self, ConfigError> {
         let config: Self = serde_json::from_value(v).map_err(ConfigError::from)?;
+        for prefix in config.module_scoped.keys() {
+            match magma_types::ModulePath::parse_prefix(prefix) {
+                Some(path) if !path.is_root() => {}
+                _ => {
+                    return Err(ConfigError::Malformed(format!(
+                        "module_scoped key `{prefix}` is not a module.<name>[.module.<name>]* path"
+                    )))
+                }
+            }
+        }
         config.moves()?;
         Ok(config)
     }
@@ -564,7 +584,13 @@ impl Config {
             .chain(self.data.values())
             .flat_map(HashMap::values)
             .chain(self.outputs.values().map(|o| &o.value))
-            .chain(self.modules.values());
+            .chain(self.modules.values())
+            .chain(
+                self.module_scoped
+                    .values()
+                    .flat_map(|t| t.resources.values().chain(t.data.values()))
+                    .flat_map(HashMap::values),
+            );
         for body in bodies {
             for reference in collect_refs(body) {
                 if let Some(rest) = reference.strip_prefix("var.") {
@@ -629,7 +655,34 @@ impl Config {
                 key: None,
             })
         });
-        managed.chain(data)
+        let scoped = self.module_scoped.iter().flat_map(|(prefix, tables)| {
+            let module = magma_types::ModulePath::parse_prefix(prefix).unwrap_or_default();
+            let managed = tables.resources.iter().flat_map({
+                let module = module.clone();
+                move |(type_name, by_name)| {
+                    let module = module.clone();
+                    by_name.keys().map(move |n| ResourceAddress {
+                        module: module.clone(),
+                        kind: ResourceKind::Managed,
+                        type_id: ResourceTypeId(type_name.clone()),
+                        name: n.clone(),
+                        key: None,
+                    })
+                }
+            });
+            let data = tables.data.iter().flat_map(move |(type_name, by_name)| {
+                let module = module.clone();
+                by_name.keys().map(move |n| ResourceAddress {
+                    module: module.clone(),
+                    kind: ResourceKind::Data,
+                    type_id: ResourceTypeId(type_name.clone()),
+                    name: n.clone(),
+                    key: None,
+                })
+            });
+            managed.chain(data)
+        });
+        managed.chain(data).chain(scoped)
     }
 
     /// The raw declared body for one address — the managed table for a
@@ -641,6 +694,17 @@ impl Config {
     /// mapping to disagree about where a data source lives.
     #[must_use]
     pub fn resource_body(&self, address: &ResourceAddress) -> Option<serde_json::Value> {
+        if !address.module.is_root() {
+            let tables = self.module_scoped.get(&address.module.prefix())?;
+            let table = match address.kind {
+                ResourceKind::Data => &tables.data,
+                _ => &tables.resources,
+            };
+            return table
+                .get(&address.type_id.0)
+                .and_then(|by_name| by_name.get(&address.name))
+                .cloned();
+        }
         let table = match address.kind {
             ResourceKind::Data => &self.data,
             _ => &self.resources,
@@ -1033,12 +1097,21 @@ fn parse_depends_on_entry(address: &str, entry: &str) -> Result<ResourceAddress,
         key: "depends_on",
         detail,
     };
-    if entry.starts_with("module.") {
+    let segs: Vec<&str> = entry.split('.').collect();
+    let mut module = Vec::new();
+    let mut at = 0;
+    while segs.get(at) == Some(&"module") && at + 3 < segs.len() {
+        module.push(segs[at + 1].to_string());
+        at += 2;
+    }
+    if segs.get(at) == Some(&"module") {
         return Err(malformed(format!(
             "`{entry}` depends on a module; magma does not expand module blocks, so this \
              ordering cannot be honoured — depend on the concrete resources instead"
         )));
     }
+    let joined = segs[at..].join(".");
+    let entry = joined.as_str();
     let (kind, rest) = match entry.strip_prefix("data.") {
         Some(rest) => (ResourceKind::Data, rest),
         None => (ResourceKind::Managed, entry),
@@ -1058,7 +1131,7 @@ fn parse_depends_on_entry(address: &str, entry: &str) -> Result<ResourceAddress,
         )));
     }
     Ok(ResourceAddress {
-        module: Default::default(),
+        module: magma_types::ModulePath(module),
         kind,
         type_id: ResourceTypeId(type_id.to_string()),
         name: name.to_string(),
@@ -1202,20 +1275,17 @@ fn kind_of(v: &serde_json::Value) -> &'static str {
 /// of the contract, not an accident.
 #[must_use]
 pub fn dependency_edges(nodes: &[DependencyNode<'_>]) -> Vec<ResourceEdge> {
-    let by_key: HashMap<(&str, &str), &ResourceAddress> = nodes
+    let key_of = |a: &ResourceAddress| (a.module.clone(), a.type_id.0.clone(), a.name.clone());
+    let by_key: HashMap<(magma_types::ModulePath, String, String), &ResourceAddress> = nodes
         .iter()
-        .map(|n| {
-            (
-                (n.address.type_id.0.as_str(), n.address.name.as_str()),
-                n.address,
-            )
-        })
+        .map(|n| (key_of(n.address), n.address))
         .collect();
 
     let mut edges = Vec::new();
     for n in nodes {
-        let self_key = (n.address.type_id.0.as_str(), n.address.name.as_str());
-        let link = |dep_key: (&str, &str), edges: &mut Vec<ResourceEdge>| {
+        let self_key = key_of(n.address);
+        let link = |dep_key: (magma_types::ModulePath, String, String),
+                    edges: &mut Vec<ResourceEdge>| {
             if dep_key == self_key {
                 return;
             }
@@ -1231,8 +1301,8 @@ pub fn dependency_edges(nodes: &[DependencyNode<'_>]) -> Vec<ResourceEdge> {
             // only as text and must be recovered from it.
             if let Some(body) = n.body {
                 for refstr in collect_refs(body) {
-                    if let Some((ty, name)) = ref_target(&refstr) {
-                        link((ty.as_str(), name.as_str()), &mut edges);
+                    if let Some(target) = magma_types::ref_address(&refstr) {
+                        link(key_of(&target), &mut edges);
                     }
                 }
             }
@@ -1241,13 +1311,16 @@ pub fn dependency_edges(nodes: &[DependencyNode<'_>]) -> Vec<ResourceEdge> {
             // Nothing is scanned, nothing is parsed, and no escape can be
             // misread — the target was never text.
             for r in n.refs {
-                if let Some(key) = r.edge_target() {
-                    link(key, &mut edges);
+                if let Some((ty, name)) = r.edge_target() {
+                    link(
+                        (magma_types::ModulePath::root(), ty.to_string(), name.to_string()),
+                        &mut edges,
+                    );
                 }
             }
         }
         for dep in n.depends_on {
-            link((dep.type_id.0.as_str(), dep.name.as_str()), &mut edges);
+            link(key_of(dep), &mut edges);
         }
     }
     edges
@@ -1320,6 +1393,29 @@ pub fn insert_into_resolution_map(
     address: &ResourceAddress,
     attributes: &serde_json::Value,
 ) {
+    if let Some((head, rest)) = address.module.0.split_first() {
+        let modules = map
+            .entry("module".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(modules) = modules.as_object_mut() else {
+            return;
+        };
+        let scope = modules
+            .entry(head.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(scope) = scope.as_object_mut() else {
+            return;
+        };
+        let mut inner: HashMap<String, serde_json::Value> =
+            std::mem::take(scope).into_iter().collect();
+        let nested = ResourceAddress {
+            module: magma_types::ModulePath(rest.to_vec()),
+            ..address.clone()
+        };
+        insert_into_resolution_map(&mut inner, &nested, attributes);
+        *scope = inner.into_iter().collect();
+        return;
+    }
     if address.kind == ResourceKind::Data {
         let data_head = map
             .entry("data".to_string())
@@ -2824,5 +2920,96 @@ mod tests {
             .expect("valid"),
         ];
         Config::from_resources(resources).expect("a declared data source is a valid target");
+    }
+}
+
+#[cfg(test)]
+mod module_scoped_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn flattened() -> Config {
+        Config::from_json(json!({
+            "resource": {"random_id": {"root": {"byte_length": 4}}},
+            "module_scoped": {
+                "module.app": {"resource": {"random_id": {"a": {"byte_length": 8}}}},
+                "module.app.module.db": {
+                    "resource": {"random_string": {"b": {
+                        "length": 12,
+                        "keepers": {"seed": "${module.app.random_id.a.hex}"},
+                        "depends_on": ["module.app.random_id.a"]
+                    }}},
+                    "data": {"external": {"q": {"program": ["true"]}}}
+                }
+            }
+        }))
+        .expect("a flattened config parses")
+    }
+
+    #[test]
+    fn module_scoped_tables_yield_module_prefixed_addresses_and_bodies() {
+        let c = flattened();
+        let mut addrs: Vec<String> = c.resource_addresses().map(|a| a.to_string()).collect();
+        addrs.sort();
+        assert_eq!(
+            addrs,
+            vec![
+                "module.app.module.db.data.external.q",
+                "module.app.module.db.random_string.b",
+                "module.app.random_id.a",
+                "random_id.root",
+            ]
+        );
+        let b = c
+            .resource_addresses()
+            .find(|a| a.to_string() == "module.app.module.db.random_string.b")
+            .unwrap();
+        assert_eq!(c.resource_body(&b).unwrap()["length"], json!(12));
+    }
+
+    #[test]
+    fn a_module_scoped_reference_and_depends_on_order_after_their_module_scoped_target() {
+        let c = flattened();
+        let typed = c.resources_typed().expect("typed");
+        let nodes: Vec<magma_types::DependencyNode<'_>> =
+            typed.iter().map(|r| r.dependency_node()).collect();
+        let edges: Vec<(String, String)> = dependency_edges(&nodes)
+            .into_iter()
+            .map(|e| (e.dependent.to_string(), e.dependency.to_string()))
+            .collect();
+        assert!(edges.contains(&(
+            "module.app.module.db.random_string.b".into(),
+            "module.app.random_id.a".into()
+        )));
+        assert!(edges.iter().all(|(_, d)| d != "random_id.root"));
+    }
+
+    #[test]
+    fn a_module_scoped_reference_resolves_through_the_nested_resolution_map() {
+        let mut map = HashMap::new();
+        let a = ResourceAddress {
+            module: magma_types::ModulePath(vec!["app".into()]),
+            kind: ResourceKind::Managed,
+            type_id: ResourceTypeId("random_id".into()),
+            name: "a".into(),
+            key: None,
+        };
+        insert_into_resolution_map(&mut map, &a, &json!({"hex": "beef"}));
+        let root = ResourceAddress {
+            module: magma_types::ModulePath::root(),
+            ..a.clone()
+        };
+        insert_into_resolution_map(&mut map, &root, &json!({"hex": "cafe"}));
+        assert_eq!(
+            resolve_reference("${module.app.random_id.a.hex}", &map).unwrap(),
+            json!("beef")
+        );
+        assert_eq!(resolve_reference("${random_id.a.hex}", &map).unwrap(), json!("cafe"));
+    }
+
+    #[test]
+    fn a_malformed_module_scoped_key_is_refused() {
+        let e = Config::from_json(json!({"module_scoped": {"app": {}}})).unwrap_err();
+        assert!(e.to_string().contains("module_scoped key"), "{e}");
     }
 }

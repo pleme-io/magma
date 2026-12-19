@@ -23,7 +23,7 @@ pub mod reference;
 
 pub use observation::{Coverage, DriftVerdict, Observation, ObservationError, RefreshCounts};
 pub use reference::{
-    AttrError, AttrStep, AttrValue, Ref, RefError, TextPart, collect_refs, ref_target,
+    AttrError, AttrStep, AttrValue, Ref, RefError, TextPart, collect_refs, ref_address, ref_target,
 };
 
 // ── Identity ───────────────────────────────────────────────────────
@@ -48,6 +48,31 @@ impl ModulePath {
     #[must_use]
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn prefix(&self) -> String {
+        self.0
+            .iter()
+            .map(|m| format!("module.{m}"))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    #[must_use]
+    pub fn parse_prefix(prefix: &str) -> Option<Self> {
+        let segs: Vec<&str> = prefix.split('.').collect();
+        if segs.len() % 2 != 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for pair in segs.chunks(2) {
+            if pair[0] != "module" || pair[1].is_empty() {
+                return None;
+            }
+            out.push(pair[1].to_string());
+        }
+        Some(Self(out))
     }
 }
 

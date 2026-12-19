@@ -626,10 +626,45 @@ pub fn ref_target(inner: &str) -> Option<(String, String)> {
     None
 }
 
+#[must_use]
+pub fn ref_address(inner: &str) -> Option<ResourceAddress> {
+    let segs: Vec<&str> = inner.split('.').collect();
+    let mut module = Vec::new();
+    let mut i = 0;
+    while segs.get(i) == Some(&"module") && i + 3 < segs.len() {
+        module.push(segs[i + 1].split('[').next().unwrap_or(segs[i + 1]).to_string());
+        i += 2;
+    }
+    if segs.get(i) == Some(&"module") {
+        return None;
+    }
+    let (type_id, name) = ref_target(&segs[i..].join("."))?;
+    Some(ResourceAddress {
+        module: crate::ModulePath(module),
+        kind: ResourceKind::Managed,
+        type_id: crate::ResourceTypeId(type_id),
+        name,
+        key: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{InstanceKey, ModulePath, ResourceTypeId};
+
+    #[test]
+    fn a_module_scoped_reference_targets_its_module_scoped_address() {
+        let a = ref_address("module.app.module.db.random_string.b.result").expect("an address");
+        assert_eq!(a.module, ModulePath(vec!["app".into(), "db".into()]));
+        assert_eq!(a.to_string(), "module.app.module.db.random_string.b");
+        assert_eq!(ref_address("aws_vpc.main.id").map(|a| a.to_string()), Some("aws_vpc.main".into()));
+        assert_eq!(ref_address("module.app.out"), None);
+        assert_eq!(ref_address("module.app.data.t.n.id"), None);
+        assert_eq!(ModulePath::parse_prefix("module.app.module.db"), Some(ModulePath(vec!["app".into(), "db".into()])));
+        assert_eq!(ModulePath::parse_prefix("module.app.db"), None);
+        assert_eq!(ModulePath(vec!["app".into(), "db".into()]).prefix(), "module.app.module.db");
+    }
     use serde_json::json;
 
     fn addr(kind: ResourceKind, type_id: &str, name: &str) -> ResourceAddress {

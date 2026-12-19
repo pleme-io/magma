@@ -430,10 +430,8 @@ fn resolve_for_structural_apply(
 /// is not dependency order. Falls back to the given order on a cycle /
 /// graph error — never refuses to apply.
 fn dependency_ordered<'a>(changes: &[&'a ResourceChange]) -> Vec<&'a ResourceChange> {
-    let by_key: HashMap<(String, String), &'a ResourceChange> = changes
-        .iter()
-        .map(|c| ((c.address.type_id.0.clone(), c.address.name.clone()), *c))
-        .collect();
+    let by_key: HashMap<ResourceAddress, &'a ResourceChange> =
+        changes.iter().map(|c| (c.address.clone(), *c)).collect();
 
     // Shared with the real provider-driven engine — see
     // `engine::build_change_graph`. This loop used to be a second,
@@ -453,7 +451,7 @@ fn dependency_ordered<'a>(changes: &[&'a ResourceChange]) -> Vec<&'a ResourceCha
         Ok(waves) => waves
             .into_sequential_order()
             .into_iter()
-            .filter_map(|a| by_key.get(&(a.type_id.0.clone(), a.name.clone())).copied())
+            .filter_map(|a| by_key.get(&a).copied())
             .collect(),
         Err(e) => {
             tracing::warn!(
