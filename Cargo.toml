@@ -43,6 +43,7 @@ members = [
     "magma-provider-registry",
     "magma-provider-api",
     "magma-provider-random",
+    "magma-provider-alpaca",
 ]
 
 [workspace.package]
@@ -111,6 +112,7 @@ magma-repo      = { path = "magma-repo", version = "0.1.49" }
 magma-provider-registry = { path = "magma-provider-registry", version = "0.1.49" }
 magma-provider-api      = { path = "magma-provider-api", version = "0.1.49" }
 magma-provider-random   = { path = "magma-provider-random", version = "0.1.49" }
+magma-provider-alpaca   = { path = "magma-provider-alpaca", version = "0.1.49" }
 
 # ── Pleme-io primitives — crates.io, NOT git ──
 # A bare git dep makes this workspace structurally unpublishable: cargo
@@ -225,6 +227,7 @@ hyper       = { version = "1", features = ["client", "http2"] }
 hyper-util  = { version = "0.1", features = ["tokio"] }
 http        = "1"
 http-body-util = "0.1"
+reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 bytes       = "1"
 
 # Build-deps for magma-protocol
@@ -253,6 +256,7 @@ rcgen          = "0.13"
 
 # ── Testing ──────────────────────────────────────────────────
 tempfile = "3"
+wiremock = "0.6"
 proptest = "1"
 insta    = "1"
 
