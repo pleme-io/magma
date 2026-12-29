@@ -11,13 +11,22 @@ pub(crate) const REQUIRED: &[&str] = &[
     "find_path",
     "find_body",
     "find_list",
-    "find_key",
-    "find_ends",
     "drop_path",
     "drop_body",
 ];
 
 pub(crate) const SIGN_IN: &[&str] = &["sign_in_path", "sign_in_body", "sign_in_token"];
+
+pub(crate) const AWS: &[&str] = &["aws_service", "aws_region", "find_target", "drop_target"];
+
+pub(crate) const OPTIONAL: &[&str] = &[
+    "before",
+    "find_ends",
+    "find_has",
+    "find_key",
+    "id",
+    "role_arn",
+];
 
 pub(crate) const NUMBERS: &[&str] = &["wait_seconds", "every_seconds"];
 
@@ -31,7 +40,8 @@ pub fn schema() -> ProviderSchema {
         REQUIRED
             .iter()
             .chain(SIGN_IN)
-            .chain(&["id"])
+            .chain(AWS)
+            .chain(OPTIONAL)
             .map(|k| (*k, CtyType::String))
             .chain(NUMBERS.iter().map(|k| (*k, CtyType::Number))),
     );

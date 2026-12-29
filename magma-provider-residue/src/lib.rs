@@ -26,7 +26,8 @@ type Attrs = BTreeMap<String, CtyValue>;
 #[derive(Default)]
 pub struct ResidueProvider {
     http: Option<reqwest::Client>,
-    role: Option<Role>,
+    role: Option<String>,
+    base: Role,
 }
 
 pub(crate) fn refused(summary: impl Into<String>, detail: impl Into<String>) -> ProviderError {
@@ -97,6 +98,23 @@ fn validate(a: &Attrs) -> Result<(), ProviderError> {
             "all of sign_in_path, sign_in_body and sign_in_token, or none",
         );
     }
+    let aws = schema::AWS
+        .iter()
+        .filter(|k| text(a, k).is_some() || unknown(a, k))
+        .count();
+    if aws != 0 && (aws != schema::AWS.len() || given != 0) {
+        return bad(
+            "aws_service",
+            "all of aws_service, aws_region, find_target and drop_target and no sign_in, or none",
+        );
+    }
+    let both = |x: &str| text(a, x).is_some() || unknown(a, x);
+    if both("find_ends") == both("find_has") {
+        return bad(
+            "find_ends",
+            "one of find_ends, for one entry, and find_has, for every one",
+        );
+    }
     if let Some(v) = text(a, "endpoint")
         && !v.starts_with("https://")
         && !v.starts_with("http://127.0.0.1:")
@@ -113,9 +131,12 @@ fn validate(a: &Attrs) -> Result<(), ProviderError> {
             return bad(key, "JSON");
         }
     }
-    if text(a, "find_ends").is_some_and(|v| v.len() < SHORTEST_END) {
+    if let Some(key) = ["find_ends", "find_has"]
+        .into_iter()
+        .find(|k| text(a, k).is_some_and(|v| v.len() < SHORTEST_END))
+    {
         return bad(
-            "find_ends",
+            key,
             "8 characters or more, or it could name more than this entry",
         );
     }
@@ -167,18 +188,46 @@ impl Entry<'_> {
         text(self.attrs, key).unwrap_or_default()
     }
 
-    async fn call(&self, path: &str, body: &Value) -> Result<(StatusCode, Value), ProviderError> {
+    async fn call(
+        &self,
+        with: &Way,
+        verb: &str,
+        body: &Value,
+    ) -> Result<(StatusCode, Value), ProviderError> {
+        let path = self.of(&format!("{verb}_path"));
         let to = format!("{}{path}", self.of("endpoint").trim_end_matches('/'));
         let lost = |e: reqwest::Error| {
             ProviderError::Transport(format!("residue: {path}: {}", e.without_url()))
         };
-        let response = self.http.post(to).json(body).send().await.map_err(lost)?;
+        let mut request = self.http.post(to);
+        if let Way::Aws(session) = with {
+            let host = self.of("endpoint").trim_end_matches('/');
+            let body = body.to_string();
+            let ask = identity::Ask {
+                service: self.of("aws_service"),
+                region: self.of("aws_region"),
+                host: host.split_once("://").map_or(host, |(_, h)| h),
+                content: "application/x-amz-json-1.1",
+                target: self.of(&format!("{verb}_target")),
+                body: &body,
+            };
+            for (name, value) in identity::signed(session, &ask, chrono::Utc::now()) {
+                request = request.header(name, value);
+            }
+            request = request.body(body);
+        } else {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(lost)?;
         let status = response.status();
         let answer = response.text().await.map_err(lost)?;
-        Ok((
-            status,
-            serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
-        ))
+        let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::String(answer));
+        let status = match answer.get("__type").and_then(Value::as_str) {
+            Some(t) if t.ends_with("AccessDeniedException") => StatusCode::FORBIDDEN,
+            Some(t) if t.ends_with("ThrottlingException") => StatusCode::TOO_MANY_REQUESTS,
+            _ => status,
+        };
+        Ok((status, answer))
     }
 
     fn said(&self, path: &str, status: StatusCode) -> ProviderError {
@@ -191,13 +240,31 @@ impl Entry<'_> {
         )
     }
 
-    async fn sign_in(&self) -> Result<String, ProviderError> {
+    fn role(&self) -> Option<Role> {
+        let arn = text(self.attrs, "role_arn").or(self.provider.role.as_deref())?;
+        Some(Role {
+            arn: arn.to_string(),
+            ..self.provider.base.clone()
+        })
+    }
+
+    async fn sign_in(&self) -> Result<Way, ProviderError> {
+        let role = self.role();
+        if !self.of("aws_service").is_empty() {
+            let role = role.ok_or_else(|| {
+                refused(
+                    "residue: an AWS entry has no role to be",
+                    "declare its role_arn or provider.residue.role_arn",
+                )
+            })?;
+            return Ok(Way::Aws(role.enter(self.http).await?));
+        }
         let path = self.of("sign_in_path");
         if path.is_empty() {
-            return Ok(String::new());
+            return Ok(Way::Token(String::new()));
         }
         let body = self.of("sign_in_body");
-        let identity = match &self.provider.role {
+        let identity = match &role {
             Some(role) if body.contains("{identity}") => {
                 identity::caller_token(&role.enter(self.http).await?, chrono::Utc::now())
             }
@@ -210,7 +277,11 @@ impl Entry<'_> {
             _ => String::new(),
         };
         let (status, answer) = self
-            .call(path, &filled(body, &[("{identity}", &identity)])?)
+            .call(
+                &Way::Token(String::new()),
+                "sign_in",
+                &filled(body, &[("{identity}", &identity)])?,
+            )
             .await?;
         if !status.is_success() {
             return Err(self.said(path, status));
@@ -219,14 +290,18 @@ impl Entry<'_> {
             .get(self.of("sign_in_token"))
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
-            .map(str::to_string)
+            .map(|t| Way::Token(t.to_string()))
             .ok_or_else(|| refused(format!("residue: {path} gave no token"), ""))
     }
 
-    async fn find(&self, token: &str) -> Result<Option<String>, ProviderError> {
+    async fn find(&self, way: &Way) -> Result<Vec<String>, ProviderError> {
         let path = self.of("find_path");
         let (status, answer) = self
-            .call(path, &filled(self.of("find_body"), &[("{token}", token)])?)
+            .call(
+                way,
+                "find",
+                &filled(self.of("find_body"), &[("{token}", way.token())])?,
+            )
             .await?;
         if !status.is_success() {
             return Err(self.said(path, status));
@@ -241,30 +316,51 @@ impl Entry<'_> {
                 ));
             }
         };
-        let ends = self.of("find_ends");
-        let mine: Vec<&str> = all
+        if answer
+            .get("nextToken")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Err(refused(
+                format!("residue: {path} has more pages than one"),
+                "narrow find_body to the entries of this one part",
+            ));
+        }
+        let (ends, has, key) = (
+            self.of("find_ends"),
+            self.of("find_has"),
+            self.of("find_key"),
+        );
+        let mine: Vec<String> = all
             .iter()
-            .filter_map(|x| x.get(self.of("find_key")).and_then(Value::as_str))
-            .filter(|v| v.ends_with(ends))
+            .filter_map(|x| if key.is_empty() { Some(x) } else { x.get(key) })
+            .filter_map(Value::as_str)
+            .filter(|v| {
+                if has.is_empty() {
+                    v.ends_with(ends)
+                } else {
+                    v.contains(has)
+                }
+            })
+            .map(str::to_string)
             .collect();
-        match mine.as_slice() {
-            [] => Ok(None),
-            [one] => Ok(Some((*one).to_string())),
-            more => Err(refused(
+        if has.is_empty() && mine.len() > 1 {
+            return Err(refused(
                 format!(
                     "residue: {} entries end with {ends:?}, none is removed",
-                    more.len()
+                    mine.len()
                 ),
-                more.join(", "),
-            )),
+                mine.join(", "),
+            ));
         }
+        Ok(mine)
     }
 
     async fn look(&self) -> Result<(), ProviderError> {
         let began = Instant::now();
         loop {
             let seen = match self.sign_in().await {
-                Ok(token) => self.find(&token).await.map(|_| ()),
+                Ok(way) => self.find(&way).await.map(|_| ()),
                 Err(e) => Err(e),
             };
             match seen {
@@ -275,25 +371,28 @@ impl Entry<'_> {
     }
 
     async fn round(&self) -> Result<Round, ProviderError> {
-        let token = self.sign_in().await?;
-        let Some(found) = self.find(&token).await? else {
-            return Ok(Round::Gone);
-        };
-        let path = self.of("drop_path");
-        let body = filled(
-            self.of("drop_body"),
-            &[("{token}", token.as_str()), ("{found}", found.as_str())],
-        )?;
-        let (status, answer) = self.call(path, &body).await?;
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            return Err(self.said(path, status));
-        }
-        if status.is_success() && self.find(&token).await?.is_none() {
+        let way = self.sign_in().await?;
+        let found = self.find(&way).await?;
+        if found.is_empty() {
             return Ok(Round::Gone);
         }
-        Ok(Round::There(format!(
-            "{found}; the last removal answered {status} {answer}"
-        )))
+        let mut last = String::new();
+        for one in &found {
+            let body = filled(
+                self.of("drop_body"),
+                &[("{token}", way.token()), ("{found}", one.as_str())],
+            )?;
+            let (status, answer) = self.call(&way, "drop", &body).await?;
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(self.said(self.of("drop_path"), status));
+            }
+            last = format!("the last removal answered {status} {answer}");
+        }
+        let left = self.find(&way).await?;
+        if left.is_empty() {
+            return Ok(Round::Gone);
+        }
+        Ok(Round::There(format!("{}; {last}", left.join(", "))))
     }
 
     async fn remove(&self) -> Result<(), ProviderError> {
@@ -327,6 +426,20 @@ impl Entry<'_> {
     }
 }
 
+enum Way {
+    Token(String),
+    Aws(identity::Session),
+}
+
+impl Way {
+    fn token(&self) -> &str {
+        match self {
+            Self::Token(t) => t,
+            Self::Aws(_) => "",
+        }
+    }
+}
+
 enum Round {
     Gone,
     There(String),
@@ -345,12 +458,13 @@ impl Provider for ResidueProvider {
     async fn configure(&mut self, config: &DynamicValue, _: &str) -> Result<(), ProviderError> {
         let attrs = attrs_of(config, &schema().provider_config)?.unwrap_or_default();
         let or = |key: &str, default: &str| text(&attrs, key).unwrap_or(default).to_string();
-        self.role = text(&attrs, "role_arn").map(|arn| Role {
-            arn: arn.to_string(),
+        self.role = text(&attrs, "role_arn").map(str::to_string);
+        self.base = Role {
+            arn: String::new(),
             token_file: or("token_file", DEFAULT_TOKEN_FILE),
             session_name: or("session_name", "residue"),
             sts: or("sts_endpoint", DEFAULT_STS),
-        });
+        };
         self.http = Some(
             reqwest::Client::builder()
                 .timeout(CALL)
