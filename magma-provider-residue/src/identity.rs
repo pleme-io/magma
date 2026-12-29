@@ -106,6 +106,11 @@ impl Role {
             .await
             .map_err(|e| ProviderError::Transport(format!("residue: STS: {e}")))?;
         let status = response.status();
+        if status.is_server_error() || status.as_u16() == 429 {
+            return Err(ProviderError::Transport(format!(
+                "residue: STS answered {status}"
+            )));
+        }
         let answer: Value = response.json().await.unwrap_or(Value::Null);
         let of = |key: &str| {
             answer

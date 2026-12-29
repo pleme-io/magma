@@ -2144,13 +2144,16 @@ dependencies = [
  "chrono",
  "hex",
  "hmac",
+ "magma-apply",
  "magma-cty",
  "magma-provider-api",
+ "magma-types",
  "reqwest",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "uuid",
  "wiremock",
 ]
 

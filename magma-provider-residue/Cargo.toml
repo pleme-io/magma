@@ -28,3 +28,6 @@ sha2               = "0.10"
 [dev-dependencies]
 tempfile = { workspace = true }
 wiremock = { workspace = true }
+magma-apply = { workspace = true }
+magma-types = { workspace = true }
+uuid = { workspace = true }

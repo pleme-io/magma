@@ -15,6 +15,7 @@ struct Api {
     busy: usize,
     lies: bool,
     sign_in: Option<u16>,
+    away: usize,
     drop: Option<u16>,
     list: Option<Value>,
     calls: Vec<String>,
@@ -35,6 +36,10 @@ impl Respond for Shared {
                     .set_body_json(json!({"Error": {"Code": "AccessDenied"}}));
             }
             return ResponseTemplate::new(200).set_body_json(json!({"AssumeRoleWithWebIdentityResponse": {"AssumeRoleWithWebIdentityResult": {"Credentials": {"AccessKeyId": "ASIA1", "SecretAccessKey": "secret-half", "SessionToken": "session-half"}}}}));
+        }
+        if api.away > 0 {
+            api.away -= 1;
+            return ResponseTemplate::new(503);
         }
         let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
         match r.url.path() {
@@ -253,7 +258,7 @@ async fn a_removal_is_believed_only_when_the_entry_is_not_listed() {
     api.lies = true;
     let said = why(bench(api, ROLE).await.destroy().await);
     assert!(
-        said.contains("still there") && said.contains(MINE),
+        said.contains("not proven gone") && said.contains(MINE),
         "{said}"
     );
 }
@@ -291,7 +296,7 @@ async fn what_cannot_be_read_or_is_not_one_entry_is_an_error() {
         let mut b = bench(api, ROLE).await;
         let said = why(b.destroy().await);
         assert!(said.contains(want), "{want}: {said}");
-        assert!(!said.contains("still there"), "{want}: {said}");
+        assert!(!said.contains("not proven gone"), "{want}: {said}");
         assert!(b.api.0.lock().unwrap().dropped.is_empty(), "{want}");
         assert!(
             !said.contains("secret-half")
@@ -335,4 +340,33 @@ async fn a_declaration_that_could_reach_too_far_is_refused_at_the_plan() {
             "{key}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_api_that_is_away_for_a_moment_stops_neither_the_making_nor_the_removal() {
+    let mut api = holds(&[MINE]);
+    api.away = 1;
+    let mut b = bench(api, ROLE).await;
+    let config = full(&ty(), &declared(&b.server.uri()));
+    b.provider
+        .apply_resource_change(ENTRY, &null(), &config, &config)
+        .await
+        .unwrap();
+    b.api.0.lock().unwrap().away = 1;
+    b.destroy().await.unwrap();
+    assert!(b.api.0.lock().unwrap().entries.is_empty());
+}
+
+#[tokio::test]
+async fn an_api_that_stays_away_ends_the_removal_in_time_and_says_so() {
+    let mut api = holds(&[MINE]);
+    api.away = usize::MAX;
+    let mut b = bench(api, ROLE).await;
+    let began = std::time::Instant::now();
+    let said = why(b.destroy().await);
+    assert!(
+        said.contains("not proven gone") && said.contains("503"),
+        "{said}"
+    );
+    assert!(began.elapsed().as_secs() <= 5);
 }

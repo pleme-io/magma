@@ -14,6 +14,8 @@ pub use identity::{DEFAULT_STS, DEFAULT_TOKEN_FILE};
 pub use schema::{ENTRY, schema};
 
 const CALL: Duration = Duration::from_secs(30);
+const LOOK: Duration = Duration::from_secs(60);
+const PAUSE: Duration = Duration::from_secs(2);
 const WAIT_SECONDS: u64 = 1200;
 const EVERY_SECONDS: u64 = 20;
 const MOST_WAIT_SECONDS: u64 = 1500;
@@ -180,6 +182,9 @@ impl Entry<'_> {
     }
 
     fn said(&self, path: &str, status: StatusCode) -> ProviderError {
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            return ProviderError::Transport(format!("residue: POST {path} answered {status}"));
+        }
         refused(
             format!("residue: {} answered {status}", self.of("name")),
             format!("POST {path}"),
@@ -255,44 +260,80 @@ impl Entry<'_> {
         }
     }
 
+    async fn look(&self) -> Result<(), ProviderError> {
+        let began = Instant::now();
+        loop {
+            let seen = match self.sign_in().await {
+                Ok(token) => self.find(&token).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            match seen {
+                Err(e) if passes(&e) && began.elapsed() < LOOK => tokio::time::sleep(PAUSE).await,
+                other => return other,
+            }
+        }
+    }
+
+    async fn round(&self) -> Result<Round, ProviderError> {
+        let token = self.sign_in().await?;
+        let Some(found) = self.find(&token).await? else {
+            return Ok(Round::Gone);
+        };
+        let path = self.of("drop_path");
+        let body = filled(
+            self.of("drop_body"),
+            &[("{token}", token.as_str()), ("{found}", found.as_str())],
+        )?;
+        let (status, answer) = self.call(path, &body).await?;
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(self.said(path, status));
+        }
+        if status.is_success() && self.find(&token).await?.is_none() {
+            return Ok(Round::Gone);
+        }
+        Ok(Round::There(format!(
+            "{found}; the last removal answered {status} {answer}"
+        )))
+    }
+
     async fn remove(&self) -> Result<(), ProviderError> {
-        let wait = Duration::from_secs(
-            seconds(self.attrs, "wait_seconds", WAIT_SECONDS).unwrap_or(WAIT_SECONDS),
-        );
-        let every = Duration::from_secs(
-            seconds(self.attrs, "every_seconds", EVERY_SECONDS).unwrap_or(EVERY_SECONDS),
+        let of = |key, default| {
+            Duration::from_secs(seconds(self.attrs, key, default).unwrap_or(default))
+        };
+        let (wait, every) = (
+            of("wait_seconds", WAIT_SECONDS),
+            of("every_seconds", EVERY_SECONDS),
         );
         let began = Instant::now();
         loop {
-            let token = self.sign_in().await?;
-            let Some(found) = self.find(&token).await? else {
-                return Ok(());
+            let why = match self.round().await {
+                Ok(Round::Gone) => return Ok(()),
+                Ok(Round::There(why)) => why,
+                Err(e) if passes(&e) => e.to_string(),
+                Err(e) => return Err(e),
             };
-            let path = self.of("drop_path");
-            let body = filled(
-                self.of("drop_body"),
-                &[("{token}", token.as_str()), ("{found}", found.as_str())],
-            )?;
-            let (status, answer) = self.call(path, &body).await?;
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Err(self.said(path, status));
-            }
-            if status.is_success() && self.find(&token).await?.is_none() {
-                return Ok(());
-            }
             if began.elapsed() + every > wait {
                 return Err(refused(
                     format!(
-                        "residue: {} is still there after {} s",
+                        "residue: {} is not proven gone after {} s",
                         self.of("name"),
                         began.elapsed().as_secs()
                     ),
-                    format!("{found}; the last removal answered {status} {answer}"),
+                    why,
                 ));
             }
             tokio::time::sleep(every).await;
         }
     }
+}
+
+enum Round {
+    Gone,
+    There(String),
+}
+
+fn passes(e: &ProviderError) -> bool {
+    matches!(e, ProviderError::Transport(_))
 }
 
 #[async_trait::async_trait]
@@ -367,8 +408,7 @@ impl Provider for ResidueProvider {
         };
         if let Some(planned) = attrs_of(planned_state, &ty)? {
             validate(&planned)?;
-            let look = entry(&planned);
-            look.find(&look.sign_in().await?).await?;
+            entry(&planned).look().await?;
             return Ok(planned_state.clone());
         }
         if let Some(prior) = attrs_of(prior_state, &ty)? {
