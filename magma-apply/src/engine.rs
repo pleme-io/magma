@@ -4024,7 +4024,89 @@ pub(crate) fn build_change_graph(changes: &[&ResourceChange]) -> ResourceGraph {
     for edge in magma_config::dependency_edges(&nodes) {
         graph.depend(edge.dependent, edge.dependency);
     }
+    for (holder, held) in deletion_edges(changes) {
+        graph.depend(held.clone(), holder.clone());
+    }
     graph
+}
+
+fn deletion_edges<'a>(
+    changes: &[&'a ResourceChange],
+) -> Vec<(&'a ResourceAddress, &'a ResourceAddress)> {
+    let identity = |c: &'a ResourceChange, keys: &[&str]| -> Vec<&'a str> {
+        keys.iter()
+            .filter_map(|k| c.before.as_ref()?.get(*k)?.as_str())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let gone: Vec<&'a ResourceChange> = changes
+        .iter()
+        .copied()
+        .filter(|c| c.action == Action::Delete && c.before.is_some())
+        .collect();
+    let mut holds: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); gone.len()];
+    for keys in [["id", "arn"].as_slice(), ["name"].as_slice()] {
+        let mut known: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (held, change) in gone.iter().enumerate() {
+            for value in identity(change, keys) {
+                known.entry(value).or_default().push(held);
+            }
+        }
+        for (holder, change) in gone.iter().enumerate() {
+            let own = identity(change, &["id", "arn", "name"]);
+            let mut values = std::collections::BTreeSet::new();
+            collect_strings(change.before.as_ref(), &mut values);
+            for value in values.iter().filter(|v| !own.contains(v)) {
+                for &held in known.get(value).into_iter().flatten() {
+                    if !reaches(&holds, held, holder) {
+                        holds[holder].insert(held);
+                    }
+                }
+            }
+        }
+    }
+    holds
+        .iter()
+        .enumerate()
+        .flat_map(|(holder, held)| held.iter().map(move |h| (holder, *h)))
+        .map(|(holder, held)| (&gone[holder].address, &gone[held].address))
+        .collect()
+}
+
+fn collect_strings<'a>(
+    value: Option<&'a serde_json::Value>,
+    into: &mut std::collections::BTreeSet<&'a str>,
+) {
+    match value {
+        Some(serde_json::Value::String(s)) => {
+            into.insert(s);
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for v in items {
+                collect_strings(Some(v), into);
+            }
+        }
+        Some(serde_json::Value::Object(fields)) => {
+            for v in fields.values() {
+                collect_strings(Some(v), into);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reaches(holds: &[std::collections::BTreeSet<usize>], from: usize, to: usize) -> bool {
+    let mut seen = vec![false; holds.len()];
+    let mut open = vec![from];
+    while let Some(at) = open.pop() {
+        if at == to {
+            return true;
+        }
+        if !std::mem::replace(&mut seen[at], true) {
+            open.extend(&holds[at]);
+        }
+    }
+    false
 }
 
 // ── Apply-time reference resolution helpers ───────────────────────────────
@@ -5688,6 +5770,144 @@ mod tests {
     /// and `depends_on` exists precisely for the case where there is no
     /// interpolation. The resource could be created before the thing it
     /// was declared to require, with no error anywhere.
+    fn deletion(kind: &str, stored: serde_json::Value) -> ResourceChange {
+        ResourceChange {
+            address: ResourceAddress {
+                module: magma_types::ModulePath::root(),
+                kind: magma_types::ResourceKind::Managed,
+                type_id: magma_types::ResourceTypeId(kind.into()),
+                name: "this".into(),
+                key: None,
+            },
+            action: Action::Delete,
+            before: Some(stored),
+            after: None,
+            reasons: vec![magma_types::ChangeReason::DeletedResource],
+            meta: Default::default(),
+        }
+    }
+
+    fn deletion_order(changes: &[ResourceChange]) -> Vec<String> {
+        let changes: Vec<&ResourceChange> = changes.iter().collect();
+        let waves = build_change_graph(&changes)
+            .waves()
+            .expect("deletions never form a cycle");
+        let mut order = Vec::new();
+        for wave in &waves {
+            order.extend(wave.iter().map(|a| a.type_id.0.clone()));
+        }
+        order
+    }
+
+    #[test]
+    fn what_holds_the_id_of_another_is_deleted_before_it() {
+        let order = deletion_order(&[
+            deletion(
+                "aws_cloudwatch_log_group",
+                serde_json::json!({"id": "app", "name": "app"}),
+            ),
+            deletion(
+                "aws_ecs_cluster",
+                serde_json::json!({"id": "arn:cluster/app", "arn": "arn:cluster/app", "name": "app"}),
+            ),
+            deletion(
+                "aws_ecs_service",
+                serde_json::json!({
+                    "id": "arn:service/app", "name": "app", "cluster": "arn:cluster/app",
+                    "task_definition": "arn:task/app:1",
+                    "network_configuration": [{"security_groups": ["sg-1"]}]
+                }),
+            ),
+            deletion(
+                "aws_ecs_task_definition",
+                serde_json::json!({"id": "app", "family": "app", "arn": "arn:task/app:1"}),
+            ),
+            deletion(
+                "aws_security_group",
+                serde_json::json!({"id": "sg-1", "name": "app"}),
+            ),
+        ]);
+        let at = |kind: &str| order.iter().position(|k| k == kind).unwrap();
+        for held in [
+            "aws_ecs_cluster",
+            "aws_ecs_task_definition",
+            "aws_security_group",
+        ] {
+            assert!(at("aws_ecs_service") < at(held), "{held}: {order:?}");
+        }
+        assert_eq!(order.len(), 5);
+    }
+
+    #[test]
+    fn resources_that_hold_each_other_are_both_deleted() {
+        let order = deletion_order(&[
+            deletion("a", serde_json::json!({"id": "id-a", "peer": "id-b"})),
+            deletion("b", serde_json::json!({"id": "id-b", "peer": "id-c"})),
+            deletion("c", serde_json::json!({"id": "id-c", "peer": "id-a"})),
+        ]);
+        assert_eq!(order.len(), 3);
+    }
+
+    #[test]
+    fn a_reference_by_name_orders_a_deletion_and_never_beats_one_by_id() {
+        let order = deletion_order(&[
+            deletion("group", serde_json::json!({"id": "g-1", "name": "subnets"})),
+            deletion(
+                "instance",
+                serde_json::json!({"id": "i-1", "group_name": "subnets"}),
+            ),
+        ]);
+        assert_eq!(order, ["instance", "group"]);
+        let order = deletion_order(&[
+            deletion(
+                "cluster",
+                serde_json::json!({"id": "c-1", "name": "app", "label": "web"}),
+            ),
+            deletion(
+                "service",
+                serde_json::json!({"id": "s-1", "name": "web", "cluster": "c-1"}),
+            ),
+        ]);
+        assert_eq!(order, ["service", "cluster"]);
+    }
+
+    #[test]
+    fn two_independent_chains_are_each_deleted_in_order() {
+        let order = deletion_order(&[
+            deletion("a-cluster", serde_json::json!({"id": "a-1"})),
+            deletion(
+                "a-service",
+                serde_json::json!({"id": "a-2", "cluster": "a-1"}),
+            ),
+            deletion("b-cluster", serde_json::json!({"id": "b-1"})),
+            deletion(
+                "b-service",
+                serde_json::json!({"id": "b-2", "cluster": "b-1"}),
+            ),
+        ]);
+        let at = |kind: &str| order.iter().position(|k| k == kind).unwrap();
+        assert!(at("a-service") < at("a-cluster"), "{order:?}");
+        assert!(at("b-service") < at("b-cluster"), "{order:?}");
+        assert_eq!(order.len(), 4);
+    }
+
+    #[test]
+    fn a_deletion_orders_nothing_but_deletions() {
+        let gone = deletion(
+            "aws_ecs_cluster",
+            serde_json::json!({"id": "arn:cluster/app"}),
+        );
+        let mut kept = deletion(
+            "aws_ecs_service",
+            serde_json::json!({"id": "s", "cluster": "arn:cluster/app"}),
+        );
+        kept.action = Action::Update;
+        kept.after = kept.before.clone();
+        let graph = build_change_graph(&[&gone, &kept]);
+        assert!(!graph.depends_on(&gone.address, &kept.address));
+        assert!(!graph.depends_on(&kept.address, &gone.address));
+    }
+
     #[test]
     fn a_declared_depends_on_orders_the_apply_even_with_no_interpolation() {
         let role = change_with_meta("aws_iam_role", "exec", Default::default());
