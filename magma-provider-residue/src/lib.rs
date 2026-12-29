@@ -356,24 +356,24 @@ impl Provider for ResidueProvider {
         _: &DynamicValue,
     ) -> Result<DynamicValue, ProviderError> {
         let ty = entry_type("apply", type_name)?;
-        if let Some(planned) = attrs_of(planned_state, &ty)? {
-            validate(&planned)?;
-            return Ok(planned_state.clone());
-        }
-        let Some(attrs) = attrs_of(prior_state, &ty)? else {
-            return Ok(planned_state.clone());
-        };
         let http = self
             .http
             .as_ref()
             .ok_or_else(|| refused("residue: the provider is not configured", ""))?;
-        Entry {
+        let entry = |attrs| Entry {
             provider: self,
             http,
-            attrs: &attrs,
+            attrs,
+        };
+        if let Some(planned) = attrs_of(planned_state, &ty)? {
+            validate(&planned)?;
+            let look = entry(&planned);
+            look.find(&look.sign_in().await?).await?;
+            return Ok(planned_state.clone());
         }
-        .remove()
-        .await?;
+        if let Some(prior) = attrs_of(prior_state, &ty)? {
+            entry(&prior).remove().await?;
+        }
         Ok(planned_state.clone())
     }
 

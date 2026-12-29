@@ -33,7 +33,7 @@
     "magma-provider-api/Cargo.toml": "ad1450cc8f5737e3477140058893fdf9180c72be07ce6496f79fd95e245ca891",
     "magma-provider-random/Cargo.toml": "2bcf90e8eec97630a6b3e7b1e671d2677c76c7ce686db180c2c1bf944ffa3ef5",
     "magma-provider-registry/Cargo.toml": "baa4c3bb55605a4f7f44ce01b1197ad260bf9558cadba67e9da1afd9a52a9fe8",
-    "magma-provider-residue/Cargo.toml": "ca891907abe00d7b2e594b0d5f8fa08c21fce8f739fbb375183151d3baf6a1b8",
+    "magma-provider-residue/Cargo.toml": "e6f0d26f7202dfa342ad08920623ba04c98cf77167d2779537dcba9dd9a59f86",
     "magma-providers/Cargo.toml": "60151e9c546439b89cd9e986eb7c177ba5c77a53eeb9412dc647421de6d5fa9d",
     "magma-replay/Cargo.toml": "f83764fbc2476b68b79f68ddb91cb2f6158d9d298eb1553728ca7d4e855087df",
     "magma-repo/Cargo.toml": "cb42db9c5ca7af203e7730434d770dea382adfa01b64807d9df88e72f25b55f2",

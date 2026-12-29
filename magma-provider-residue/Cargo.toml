@@ -1,6 +1,6 @@
 [package]
 name        = "magma-provider-residue"
-description = "magma — a native, in-process Rust provider for entries that a declared part leaves in an API by itself. Nothing is created; a destroy finds the entry, removes it and proves it gone."
+description = "magma — a native, in-process Rust provider for entries that a declared part leaves in an API by itself. Making it only proves that it can be looked for; a destroy finds the entry, removes it and proves it gone."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

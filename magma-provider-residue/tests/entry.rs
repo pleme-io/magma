@@ -156,7 +156,7 @@ fn why(r: Result<DynamicValue, ProviderError>) -> String {
 }
 
 #[tokio::test]
-async fn making_and_reading_an_entry_calls_nobody_and_keeps_it_in_the_state() {
+async fn making_an_entry_only_looks_and_reading_it_calls_nobody() {
     let mut b = bench(Api::default(), ROLE).await;
     let config = full(&ty(), &declared(&b.server.uri()));
     let plan = b
@@ -185,7 +185,29 @@ async fn making_and_reading_an_entry_calls_nobody_and_keeps_it_in_the_state() {
         again.state.to_json(&ty()).unwrap(),
         state.to_json(&ty()).unwrap()
     );
-    assert!(b.api.0.lock().unwrap().calls.is_empty());
+    assert_eq!(b.api.0.lock().unwrap().calls, ["/sts", "/auth", "/list"]);
+}
+
+#[tokio::test]
+async fn an_entry_that_could_not_be_removed_later_is_not_made() {
+    for api in [
+        Api {
+            sign_in: Some(403),
+            ..Api::default()
+        },
+        Api {
+            list: Some(json!({})),
+            ..Api::default()
+        },
+    ] {
+        let mut b = bench(api, ROLE).await;
+        let config = full(&ty(), &declared(&b.server.uri()));
+        let made = b
+            .provider
+            .apply_resource_change(ENTRY, &null(), &config, &config)
+            .await;
+        assert!(made.is_err());
+    }
 }
 
 #[tokio::test]
