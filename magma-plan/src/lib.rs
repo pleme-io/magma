@@ -688,7 +688,57 @@ fn attribute_matches(
     if resource_type == "aws_budgets_budget" && field_name == "limit_amount" {
         return decimal_string_matches(before_v, after_v);
     }
+    if resource_type == "aws_ecs_task_definition" && field_name == "container_definitions" {
+        return container_definitions_match(before_v, after_v);
+    }
     subset_matches(before_v, after_v)
+}
+
+fn container_definitions_match(before_v: &serde_json::Value, after_v: &serde_json::Value) -> bool {
+    let parsed = |v: &serde_json::Value| -> Option<Vec<serde_json::Value>> {
+        let list = match v {
+            serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+            other => other.clone(),
+        };
+        list.as_array().cloned()
+    };
+    let (Some(before), Some(after)) = (parsed(before_v), parsed(after_v)) else {
+        return before_v == after_v;
+    };
+    before.len() == after.len()
+        && after.iter().all(|a| {
+            before
+                .iter()
+                .any(|b| a.get("name") == b.get("name") && container_matches(b, a))
+        })
+}
+
+fn container_matches(before_v: &serde_json::Value, after_v: &serde_json::Value) -> bool {
+    let (Some(before), Some(after)) = (before_v.as_object(), after_v.as_object()) else {
+        return before_v == after_v;
+    };
+    let ordered = |k: &str| k == "command" || k == "entryPoint";
+    after.iter().all(|(k, a)| match before.get(k) {
+        None => is_empty_value(a),
+        Some(b) if ordered(k) => a == b,
+        Some(b) if k == "healthCheck" => {
+            a.get("command") == b.get("command") && subset_matches(b, a)
+        }
+        Some(b) => (is_empty_value(a) && is_empty_value(b)) || subset_matches(b, a),
+    }) && before
+        .iter()
+        .all(|(k, b)| after.contains_key(k) || is_empty_value(b))
+}
+
+fn is_empty_value(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::Number(n) => n.as_f64() == Some(0.0),
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+    }
 }
 
 /// `true` iff `after_v` (a config-declared value) subset-matches
@@ -1868,6 +1918,110 @@ mod tests {
             p.resource_changes[0].action,
             Action::NoOp,
             "a JSON policy re-serialized with reordered keys must not report drift"
+        );
+    }
+
+    fn container_plan(stored: serde_json::Value, declared: serde_json::Value) -> Action {
+        attribute_plan(
+            "aws_ecs_task_definition",
+            "container_definitions",
+            stored,
+            declared,
+        )
+    }
+
+    fn attribute_plan(
+        kind: &str,
+        attribute: &str,
+        stored: serde_json::Value,
+        declared: serde_json::Value,
+    ) -> Action {
+        let cfg = Config::from_json(json!({
+            "resource": { kind: { "this": { attribute: declared.to_string() } } }
+        }))
+        .unwrap();
+        let mut st = empty_state();
+        st.resources.push(mk_state_resource(
+            kind,
+            "this",
+            json!({ attribute: stored.to_string(), "id": "this" }),
+        ));
+        plan(&cfg, &st).unwrap().resource_changes[0].action.clone()
+    }
+
+    fn declared_container() -> serde_json::Value {
+        json!([{
+            "name": "app", "image": "app:1", "essential": true, "secrets": [],
+            "environment": [{"name": "B", "value": "2"}, {"name": "A", "value": "1"}],
+            "portMappings": [{"containerPort": 80}],
+            "healthCheck": {"command": ["CMD-SHELL", "true"], "interval": 15}
+        }])
+    }
+
+    fn stored_container() -> serde_json::Value {
+        json!([{
+            "name": "app", "image": "app:1", "essential": true, "cpu": 0,
+            "environment": [{"name": "A", "value": "1"}, {"name": "B", "value": "2"}],
+            "portMappings": [{"containerPort": 80, "hostPort": 80, "protocol": "tcp"}],
+            "healthCheck": {"command": ["CMD-SHELL", "true"], "interval": 15, "retries": 3},
+            "mountPoints": [], "volumesFrom": [], "systemControls": []
+        }])
+    }
+
+    #[test]
+    fn a_container_definition_the_cloud_filled_with_defaults_is_noop() {
+        assert_eq!(
+            container_plan(stored_container(), declared_container()),
+            Action::NoOp
+        );
+    }
+
+    #[test]
+    fn a_container_definition_that_really_differs_still_updates() {
+        let changed = |path: &str, v: serde_json::Value| {
+            let mut c = declared_container();
+            *c.pointer_mut(path).unwrap() = v;
+            c
+        };
+        for (what, declared) in [
+            ("image", changed("/0/image", json!("app:2"))),
+            ("a value", changed("/0/environment/0/value", json!("3"))),
+            (
+                "a variable less",
+                changed("/0/environment", json!([{"name": "A", "value": "1"}])),
+            ),
+            (
+                "a secret",
+                changed("/0/secrets", json!([{"name": "K", "valueFrom": "arn"}])),
+            ),
+            (
+                "the order of a command",
+                changed("/0/healthCheck/command", json!(["true", "CMD-SHELL"])),
+            ),
+        ] {
+            assert_eq!(
+                container_plan(stored_container(), declared),
+                Action::Update,
+                "{what}"
+            );
+        }
+        let mut less = declared_container();
+        less[0].as_object_mut().unwrap().remove("healthCheck");
+        assert_eq!(
+            container_plan(stored_container(), less),
+            Action::Update,
+            "a health check no longer declared"
+        );
+    }
+
+    #[test]
+    fn a_policy_with_a_statement_field_nobody_declared_still_updates() {
+        let declared = json!({"Statement": [{"Effect": "Allow", "Action": "s3:GetObject"}]});
+        let stored =
+            json!({"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": []}]});
+        assert_eq!(
+            attribute_plan("aws_iam_policy", "policy", stored, declared),
+            Action::Update
         );
     }
 
