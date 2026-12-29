@@ -73,8 +73,8 @@ use chrono::Utc;
 use magma_attest::hash_plan_inputs;
 use magma_config::Config;
 use magma_types::{
-    Action, ChangeReason, Plan, ProviderInstance, ResourceAddress, ResourceChange, ResourceKind,
-    ResourceMeta, State,
+    Action, ChangeReason, Plan, PlanId, ProviderInstance, ResourceAddress, ResourceChange,
+    ResourceKind, ResourceMeta, State,
 };
 
 mod compliance;
@@ -244,6 +244,15 @@ fn deleted_provider_instance(
             address: addr.to_string(),
             source,
         })
+}
+
+pub fn plan_id(changes: &[ResourceChange], state: &State) -> Result<PlanId, PlanError> {
+    let canonical = serde_json::to_vec(&PlanInputs {
+        changes,
+        state_serial: state.serial,
+        state_lineage: state.lineage,
+    })?;
+    Ok(hash_plan_inputs(&canonical))
 }
 
 pub fn plan(config: &Config, state: &State) -> Result<Plan, PlanError> {
@@ -465,16 +474,8 @@ pub fn plan(config: &Config, state: &State) -> Result<Plan, PlanError> {
         )
     });
 
-    // Hash inputs for the typed PlanId.
-    let canonical = serde_json::to_vec(&PlanInputs {
-        changes: &changes,
-        state_serial: state.serial,
-        state_lineage: state.lineage,
-    })?;
-    let plan_id = hash_plan_inputs(&canonical);
-
     Ok(Plan {
-        id: plan_id,
+        id: plan_id(&changes, state)?,
         created_at: Utc::now(),
         config_root: std::path::PathBuf::new(),
         variables: Default::default(),

@@ -22,11 +22,13 @@ use chrono::Utc;
 use magma_config::resolve_reference;
 use magma_cty::{CtyType, DynamicValue};
 use magma_graph::ResourceGraph;
-use magma_plugin::provider::{Provider, ProviderConn, ProviderError, ProviderSchema, is_retryable};
+use magma_plugin::provider::{
+    PlannedChange, Provider, ProviderConn, ProviderError, ProviderSchema, is_retryable,
+};
 use magma_plugin::{Plugin, PluginSpec, ProviderCrash};
 use magma_types::{
-    Action, Plan, ProviderInstance, ResourceAddress, ResourceChange, ResourceKind, State,
-    StateInstance, StateResource,
+    Action, ChangeReason, Plan, ProviderInstance, ResourceAddress, ResourceChange, ResourceKind,
+    State, StateInstance, StateResource,
 };
 use samba::LeakyBucket;
 
@@ -157,6 +159,18 @@ pub enum EngineError {
         max_processes: usize,
         waited_ms: u64,
     },
+    #[error(
+        "{address}: planned as an in-place update, but the provider requires replacing it because of {}; refused before any change to it",
+        .paths.join(", ")
+    )]
+    UnplannedReplace { address: String, paths: Vec<String> },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnplannedReplace {
+    #[default]
+    Allow,
+    Refuse,
 }
 
 /// Build a crash-aware [`EngineError`] from a failed provider RPC. ONE
@@ -258,6 +272,7 @@ pub struct ApplyContext {
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub rpc_guard: Option<Arc<crate::guard::RpcGuard>>,
     pub variables: BTreeMap<String, serde_json::Value>,
+    pub unplanned_replace: UnplannedReplace,
 }
 
 /// Default mutation pace: 1 request/second — GitHub's documented minimum
@@ -346,7 +361,14 @@ impl ApplyContext {
             provider_factory: Arc::new(GrpcProviderFactory),
             rpc_guard: None,
             variables: BTreeMap::new(),
+            unplanned_replace: UnplannedReplace::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_unplanned_replace(mut self, policy: UnplannedReplace) -> Self {
+        self.unplanned_replace = policy;
+        self
     }
 
     #[must_use]
@@ -1417,10 +1439,8 @@ pub async fn run_plan_with_providers_resumable(
             stats.nodes_attempted += 1;
             // Substitute ${ref}s against everything applied so far — including,
             // on a resumed cycle, everything earlier cycles wrote into `state`.
-            let mut resolved = change.clone();
-            if let Some(after) = resolved.after.as_mut() {
-                substitute_refs(after, &state_map);
-            }
+            let (resolved, unresolved) = resolve_change(change, &state_map);
+            warn_unresolved(&unresolved);
             // `apply_one` RECORDS its state writes into `rec` rather than
             // performing them, so the write is applied here, at a point the
             // caller controls, immediately before the checkpoint. The commit
@@ -1840,6 +1860,8 @@ pub struct RefreshReport {
     /// false-drop → +N-create → adopt oscillation. `dropped_*` are zeroed when
     /// this fires.
     pub suppressed_mass_drop: usize,
+    pub replacements_planned: usize,
+    pub replacements_not_asked: usize,
 }
 
 impl RefreshReport {
@@ -1868,7 +1890,8 @@ impl RefreshReport {
 }
 
 impl From<RefreshReport> for magma_types::RefreshCounts {
-    /// Field-for-field. `RefreshReport` stays where the refresh lives;
+    /// The read accounting, field-for-field; the replacement counts describe
+    /// the plan, not the reads. `RefreshReport` stays where the refresh lives;
     /// `RefreshCounts` is the border shape that travels on persisted
     /// artifacts, so `magma-types` never has to depend on the apply engine.
     fn from(r: RefreshReport) -> Self {
@@ -2364,7 +2387,7 @@ pub async fn refresh_then_plan(
     ctx: Option<&ApplyContext>,
 ) -> Result<(Plan, Option<RefreshReport>), magma_plan::PlanError> {
     state.apply_moved(&cfg.moves()?)?;
-    let report = match ctx {
+    let mut report = match ctx {
         Some(ctx) => Some(refresh_state(state, ctx).await),
         None => None,
     };
@@ -2403,10 +2426,124 @@ pub async fn refresh_then_plan(
         magma_types::Observation::unrefreshed,
         RefreshReport::observation,
     );
-    let plan = magma_plan::plan(cfg, state)?
+    let mut plan = magma_plan::plan(cfg, state)?
         .with_observation(observation)
         .with_probe_refusals(probe_refusals);
+    if let (Some(ctx), Some(report)) = (ctx, report.as_mut()) {
+        let mut known = cfg.resolution_map(state)?;
+        magma_config::insert_variables_into_resolution_map(&mut known, &ctx.variables);
+        plan_required_replacements(&mut plan, &known, ctx, report).await;
+        if report.replacements_planned > 0 {
+            plan.id = magma_plan::plan_id(&plan.resource_changes, state)?;
+        }
+    }
     Ok((plan, report))
+}
+
+async fn plan_required_replacements(
+    plan: &mut Plan,
+    known: &HashMap<String, serde_json::Value>,
+    ctx: &ApplyContext,
+    report: &mut RefreshReport,
+) {
+    let mut registry = Registry::new(ctx);
+    let updates = plan.resource_changes.iter_mut().filter(|c| {
+        c.action == Action::Update && c.before.as_ref().is_some_and(|before| !before.is_null())
+    });
+    for change in updates {
+        let (resolved, unresolved) = resolve_change(change, known);
+        if !unresolved.is_empty() {
+            report.replacements_not_asked += 1;
+            tracing::warn!(
+                address = %change.address,
+                references = ?unresolved,
+                "magma plan: not asked whether this update needs a replacement, a reference is not resolved yet"
+            );
+            continue;
+        }
+        match required_replacement(&resolved, &mut registry).await {
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) => {
+                report.replacements_planned += 1;
+                tracing::warn!(
+                    address = %change.address,
+                    paths = ?paths,
+                    "magma plan: the provider requires replacing this resource, planned as a replace"
+                );
+                change.action = Action::Replace;
+                change.reasons.push(ChangeReason::RequiresReplace);
+            }
+            Err(e) => {
+                report.replacements_not_asked += 1;
+                tracing::warn!(
+                    address = %change.address,
+                    error = %e,
+                    "magma plan: the provider did not say whether this update needs a replacement"
+                );
+            }
+        }
+    }
+}
+
+async fn required_replacement(
+    change: &ResourceChange,
+    registry: &mut Registry<'_>,
+) -> Result<Vec<String>, EngineError> {
+    let pacer = registry.ctx.pacer.clone();
+    if let Some(b) = registry.ctx.progress() {
+        b.note_subject(change.address.to_string());
+    }
+    if let Some(p) = pacer.as_deref() {
+        let _ = p.acquire().await;
+    }
+    let type_name = &change.address.type_id.0;
+    let instance = provider_for_change(change);
+    let provider_name = instance.to_string();
+    let lp = registry.get(&instance).await?;
+    let implied = lp
+        .schema
+        .resource(type_name)
+        .ok_or_else(|| EngineError::NoResourceSchema(type_name.clone(), provider_name.clone()))?
+        .clone();
+    let encode = |value: Option<&serde_json::Value>| {
+        DynamicValue::from_json(value.unwrap_or(&serde_json::Value::Null), &implied)
+            .map_err(|e| EngineError::Cty(e.to_string()))
+    };
+    let prior = encode(change.before.as_ref())?;
+    let config = encode(change.after.as_ref())?;
+    let planned = plan_with_provider(
+        lp,
+        pacer.as_deref(),
+        &provider_name,
+        "plan_resource_change",
+        type_name,
+        &prior,
+        &config,
+    )
+    .await?;
+    Ok(planned.requires_replace)
+}
+
+async fn plan_with_provider(
+    lp: &mut LiveProvider,
+    pacer: Option<&LeakyBucket>,
+    provider_name: &str,
+    op: &str,
+    type_name: &str,
+    prior: &DynamicValue,
+    config: &DynamicValue,
+) -> Result<PlannedChange, EngineError> {
+    match rpc_retry!(
+        pacer,
+        lp.conn
+            .plan_resource_change(type_name, prior, config, config)
+    ) {
+        Ok(planned) => Ok(planned),
+        Err(e) => {
+            let (crash, close) = provider_failure_signals(lp);
+            Err(rpc_error(provider_name, op, crash, close, &e.to_string()))
+        }
+    }
 }
 
 /// Does a provider error message *look like* an already-exists diagnostic?
@@ -2990,6 +3127,7 @@ async fn apply_one_inner(
     // question, and it is the only honest basis for deciding whether
     // raising `ApplyContext::concurrency` above 1 can help at all.
     let pacer = reg.ctx.pacer.clone();
+    let unplanned_replace = reg.ctx.unplanned_replace;
     if let Some(p) = pacer.as_deref() {
         let waited = std::time::Instant::now();
         let _ = p.acquire().await;
@@ -3065,35 +3203,29 @@ async fn apply_one_inner(
             // Provider normalizes the proposed state (computes defaults +
             // marks computed attributes unknown). Terraform requires the
             // planned state to flow from plan → apply.
-            let planned = match rpc_retry!(
+            let planned = plan_with_provider(
+                lp,
                 pacer.as_deref(),
-                lp.conn
-                    .plan_resource_change(&type_name, &prior_dv, &config_dv, &config_dv)
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    let (crash, close) = provider_failure_signals(lp);
-                    return Err(rpc_error(
-                        &provider_name,
-                        "plan_resource_change",
-                        crash,
-                        close,
-                        &e.to_string(),
-                    ));
-                }
-            };
+                &provider_name,
+                "plan_resource_change",
+                &type_name,
+                &prior_dv,
+                &config_dv,
+            )
+            .await?;
 
             // The provider's `requires_replace` — computed by the SAME RPC
             // above — is the ONLY authoritative signal for "does this
             // change need destroy+create instead of an in-place update?".
             // magma-plan's Config×State heuristic cannot know this (see
-            // magma-plan's module docs): a ForceNew attribute plans as a
-            // plain `Action::Update` there today. Honor the provider's
-            // live signal regardless of what the plan said, AND honor an
+            // magma-plan's module docs): `refresh_then_plan` asks the
+            // provider and plans `Action::Replace`, but a plan made without
+            // provider access, or whose question went unanswered, still says
+            // `Action::Update`. Honor the provider's live signal unless
+            // `UnplannedReplace::Refuse` forbids it, AND honor an
             // already-Replace-classified change (`Action::Replace` /
-            // `CreateThenDelete` / `DeleteThenCreate`, in case a future
-            // schema-aware magma-plan or another Reconciler produced one)
-            // so neither source can be silently ignored.
+            // `CreateThenDelete` / `DeleteThenCreate`) so neither source can
+            // be silently ignored.
             //
             // Before this branch existed, EVERY one of these cases fell
             // through to the single `apply_resource_change` call below,
@@ -3134,6 +3266,15 @@ async fn apply_one_inner(
                 !planned.requires_replace.is_empty(),
                 change.action,
             );
+            if is_replace
+                && change.action == Action::Update
+                && unplanned_replace == UnplannedReplace::Refuse
+            {
+                return Err(EngineError::UnplannedReplace {
+                    address: change.address.to_string(),
+                    paths: planned.requires_replace,
+                });
+            }
             if is_replace {
                 return apply_replace(
                     change,
@@ -3641,23 +3782,16 @@ async fn apply_replace(
     rec.remove(&change.address);
 
     // 2. Re-plan the create half from a clean slate.
-    let create_planned = match rpc_retry!(
+    let create_planned = plan_with_provider(
+        lp,
         pacer,
-        lp.conn
-            .plan_resource_change(type_name, &null_dv, config_dv, config_dv)
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            let (crash, close) = provider_failure_signals(lp);
-            return Err(rpc_error(
-                provider_name,
-                "plan_resource_change[replace:create]",
-                crash,
-                close,
-                &e.to_string(),
-            ));
-        }
-    };
+        provider_name,
+        "plan_resource_change[replace:create]",
+        type_name,
+        &null_dv,
+        config_dv,
+    )
+    .await?;
 
     // 3. Create the replacement.
     let new_dv = match rpc_retry!(
@@ -4074,6 +4208,73 @@ fn repo_name_ref_fallback(inner: &str) -> Option<String> {
 /// still creates successfully; only the workflow itself would fail at
 /// GitHub's own YAML-expression-parse time, far downstream of this apply.
 fn substitute_refs(v: &mut serde_json::Value, sm: &HashMap<String, serde_json::Value>) {
+    let mut unresolved = Vec::new();
+    resolve_refs(v, sm, &mut unresolved);
+    warn_unresolved(&unresolved);
+}
+
+#[derive(Debug)]
+struct UnresolvedRef {
+    reference: String,
+    error: String,
+}
+
+fn resolve_change(
+    change: &ResourceChange,
+    sm: &HashMap<String, serde_json::Value>,
+) -> (ResourceChange, Vec<UnresolvedRef>) {
+    let mut resolved = change.clone();
+    let mut unresolved = Vec::new();
+    let Some(after) = resolved.after.as_mut() else {
+        return (resolved, unresolved);
+    };
+    let kept = ignored_attributes(change);
+    if let Some(attrs) = after.as_object_mut() {
+        for (name, _) in &kept {
+            attrs.remove(name);
+        }
+    }
+    resolve_refs(after, sm, &mut unresolved);
+    if let Some(attrs) = after.as_object_mut() {
+        attrs.extend(kept);
+    }
+    (resolved, unresolved)
+}
+
+fn ignored_attributes(change: &ResourceChange) -> Vec<(String, serde_json::Value)> {
+    let object = |v: &Option<serde_json::Value>| v.as_ref().and_then(|v| v.as_object().cloned());
+    let (Some(before), Some(after)) = (object(&change.before), object(&change.after)) else {
+        return Vec::new();
+    };
+    change
+        .meta
+        .ignore_changes
+        .iter()
+        .filter(|name| before.contains_key(*name) || after.contains_key(*name))
+        .map(|name| (name.clone(), before.get(name).cloned().unwrap_or_default()))
+        .collect()
+}
+
+fn warn_unresolved(unresolved: &[UnresolvedRef]) {
+    for UnresolvedRef { reference, error } in unresolved {
+        tracing::warn!(
+            reference = %reference,
+            error = %error,
+            "magma apply: UNRESOLVED reference — sending the \
+             literal to the provider, which will reject it as a \
+             malformed value on THIS resource. The real fault is \
+             upstream: whatever this reference points at is not in \
+             the resolution map (a data source that failed to read, \
+             or a resource not yet applied)."
+        );
+    }
+}
+
+fn resolve_refs(
+    v: &mut serde_json::Value,
+    sm: &HashMap<String, serde_json::Value>,
+    unresolved: &mut Vec<UnresolvedRef>,
+) {
     match v {
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
@@ -4133,16 +4334,10 @@ fn substitute_refs(v: &mut serde_json::Value, sm: &HashMap<String, serde_json::V
                             if let Some(n) = repo_name_ref_fallback(inner) {
                                 *v = serde_json::Value::String(n);
                             } else {
-                                tracing::warn!(
-                                    reference = %trimmed,
-                                    error = %e,
-                                    "magma apply: UNRESOLVED reference — sending the \
-                                     literal to the provider, which will reject it as a \
-                                     malformed value on THIS resource. The real fault is \
-                                     upstream: whatever this reference points at is not in \
-                                     the resolution map (a data source that failed to read, \
-                                     or a resource not yet applied)."
-                                );
+                                unresolved.push(UnresolvedRef {
+                                    reference: trimmed.to_string(),
+                                    error: e.to_string(),
+                                });
                             }
                         }
                     }
@@ -4178,7 +4373,13 @@ fn substitute_refs(v: &mut serde_json::Value, sm: &HashMap<String, serde_json::V
                             match resolve_reference(full, sm) {
                                 Ok(serde_json::Value::String(rs)) => result.push_str(&rs),
                                 Ok(other) => result.push_str(&other.to_string()),
-                                Err(_) => result.push_str(full),
+                                Err(e) => {
+                                    unresolved.push(UnresolvedRef {
+                                        reference: full.to_string(),
+                                        error: e.to_string(),
+                                    });
+                                    result.push_str(full);
+                                }
                             }
                             i += 2 + end + 1;
                             last_push = i;
@@ -4194,8 +4395,10 @@ fn substitute_refs(v: &mut serde_json::Value, sm: &HashMap<String, serde_json::V
                 *s = result;
             }
         }
-        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| substitute_refs(x, sm)),
-        serde_json::Value::Object(o) => o.values_mut().for_each(|x| substitute_refs(x, sm)),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| resolve_refs(x, sm, unresolved)),
+        serde_json::Value::Object(o) => {
+            o.values_mut().for_each(|x| resolve_refs(x, sm, unresolved))
+        }
         _ => {}
     }
 }
@@ -7604,5 +7807,485 @@ mod identity_probe_tests {
             ["aws_vpc"],
             "only the sibling's create reached the provider"
         );
+    }
+}
+
+#[cfg(test)]
+mod replacement_planning_tests {
+    use super::*;
+    use crate::provider_reference_for;
+    use magma_plugin::provider::{Diag, Severity};
+    use magma_types::{InstanceStatus, ModulePath, ResourceTypeId};
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    fn db_type() -> CtyType {
+        CtyType::Object(BTreeMap::from([
+            ("id".to_string(), CtyType::String),
+            ("identifier".to_string(), CtyType::String),
+            ("instance_class".to_string(), CtyType::String),
+            ("kms_key_id".to_string(), CtyType::String),
+            ("storage_encrypted".to_string(), CtyType::Bool),
+        ]))
+    }
+
+    fn schema() -> ProviderSchema {
+        ProviderSchema {
+            provider_config: CtyType::Object(BTreeMap::new()),
+            resources: BTreeMap::from([("aws_db_instance".to_string(), db_type())]),
+            data_sources: BTreeMap::new(),
+            resource_versions: BTreeMap::new(),
+        }
+    }
+
+    fn json_of(dv: &DynamicValue) -> Value {
+        dv.to_json(&db_type()).unwrap()
+    }
+
+    struct ForceNewDb {
+        silent: bool,
+        calls: Calls,
+    }
+
+    impl ForceNewDb {
+        fn log(&self, verb: &str, attrs: &Value) {
+            let name = attrs["identifier"].as_str().unwrap_or("?");
+            self.calls.lock().unwrap().push(format!("{verb} {name}"));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ForceNewDb {
+        async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError> {
+            Ok(schema())
+        }
+        async fn configure(&mut self, _: &DynamicValue, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn plan_resource_change(
+            &mut self,
+            _: &str,
+            prior: &DynamicValue,
+            proposed: &DynamicValue,
+            _: &DynamicValue,
+        ) -> Result<PlannedChange, ProviderError> {
+            let (before, after) = (json_of(prior), json_of(proposed));
+            self.log("plan", &after);
+            if self.silent {
+                return Err(ProviderError::Diagnostics(vec![Diag {
+                    severity: Severity::Error,
+                    summary: "cannot plan".into(),
+                    detail: String::new(),
+                }]));
+            }
+            let encrypted = |v: &Value| v["storage_encrypted"].as_bool().unwrap_or(false);
+            let mut requires_replace = Vec::new();
+            if encrypted(&before) != encrypted(&after) {
+                requires_replace.push("storage_encrypted".to_string());
+            }
+            if before["kms_key_id"] != after["kms_key_id"] {
+                requires_replace.push("kms_key_id".to_string());
+            }
+            Ok(PlannedChange {
+                state: proposed.clone(),
+                requires_replace,
+            })
+        }
+        async fn apply_resource_change(
+            &mut self,
+            _: &str,
+            prior: &DynamicValue,
+            planned: &DynamicValue,
+            _: &DynamicValue,
+        ) -> Result<DynamicValue, ProviderError> {
+            let (before, mut after) = (json_of(prior), json_of(planned));
+            if after.is_null() {
+                self.log("destroy", &before);
+                return Ok(planned.clone());
+            }
+            self.log(if before.is_null() { "create" } else { "update" }, &after);
+            after["id"] = json!("db-applied");
+            DynamicValue::from_json(&after, &db_type())
+                .map_err(|e| ProviderError::Transport(e.to_string()))
+        }
+        async fn read_resource(
+            &mut self,
+            _: &str,
+            current: &DynamicValue,
+        ) -> Result<Option<DynamicValue>, ProviderError> {
+            Ok(Some(current.clone()))
+        }
+        async fn read_data_source(
+            &mut self,
+            _: &str,
+            _: &DynamicValue,
+        ) -> Result<Option<DynamicValue>, ProviderError> {
+            Ok(None)
+        }
+        async fn import_resource_state(
+            &mut self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<DynamicValue>, ProviderError> {
+            Ok(None)
+        }
+        async fn upgrade_resource_state(
+            &mut self,
+            _: &str,
+            _: i64,
+            _: &[u8],
+        ) -> Result<DynamicValue, ProviderError> {
+            Err(ProviderError::NoNewState)
+        }
+    }
+
+    struct ForceNewDbFactory {
+        silent: bool,
+        calls: Calls,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderFactory for ForceNewDbFactory {
+        async fn dial(&self, _: DialRequest<'_>) -> Result<LiveProvider, EngineError> {
+            Ok(LiveProvider {
+                transport: Box::new(InProcessTransport),
+                conn: Box::new(ForceNewDb {
+                    silent: self.silent,
+                    calls: Arc::clone(&self.calls),
+                }),
+                schema: schema(),
+                abandoned: None,
+            })
+        }
+    }
+
+    fn provider(silent: bool) -> (ApplyContext, Calls) {
+        let calls = Calls::default();
+        let ctx = ApplyContext::new(PathBuf::from("/ws"))
+            .without_pacer()
+            .with_provider_factory(Arc::new(ForceNewDbFactory {
+                silent,
+                calls: Arc::clone(&calls),
+            }));
+        (ctx, calls)
+    }
+
+    fn drain(calls: &Calls) -> Vec<String> {
+        std::mem::take(&mut *calls.lock().unwrap())
+    }
+
+    fn state(names: &[&str]) -> State {
+        let resources = names
+            .iter()
+            .map(|name| {
+                let address = ResourceAddress {
+                    module: ModulePath::root(),
+                    kind: ResourceKind::Managed,
+                    type_id: ResourceTypeId("aws_db_instance".into()),
+                    name: (*name).into(),
+                    key: None,
+                };
+                StateResource {
+                    provider: provider_reference_for(&address, None),
+                    address,
+                    instances: vec![StateInstance {
+                        index_key: None,
+                        schema_version: 0,
+                        attributes: json!({
+                            "id": format!("db-{name}"),
+                            "identifier": name,
+                            "instance_class": "small",
+                            "kms_key_id": "key-1",
+                            "storage_encrypted": true
+                        }),
+                        sensitive_attribute_paths: vec![],
+                        private: vec![],
+                        dependencies: vec![],
+                        status: InstanceStatus::Ready,
+                    }],
+                }
+            })
+            .collect();
+        State {
+            version: 4,
+            terraform_version: "1.9.0".into(),
+            serial: 1,
+            lineage: uuid::Uuid::nil(),
+            outputs: Default::default(),
+            resources,
+        }
+    }
+
+    fn config(dbs: Value) -> magma_config::Config {
+        magma_config::Config::from_json(json!({ "resource": { "aws_db_instance": dbs } }))
+            .expect("valid config")
+    }
+
+    fn resized(name: &str) -> Value {
+        json!({ "identifier": name, "instance_class": "large", "kms_key_id": "key-1" })
+    }
+
+    fn resized_encrypted(name: &str) -> Value {
+        let mut db = resized(name);
+        db["storage_encrypted"] = json!(true);
+        db
+    }
+
+    fn change<'a>(plan: &'a Plan, name: &str) -> &'a ResourceChange {
+        plan.resource_changes
+            .iter()
+            .find(|c| c.address.name == name)
+            .expect("the resource is in the plan")
+    }
+
+    #[tokio::test]
+    async fn a_force_new_attribute_is_planned_as_a_replace_and_replaced_once() {
+        let (ctx, calls) = provider(false);
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized("orders") }));
+
+        let (plan, report) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+        let orders = change(&plan, "orders");
+        assert_eq!(orders.action, Action::Replace);
+        assert_eq!(
+            orders.reasons,
+            [ChangeReason::AttributeDrift, ChangeReason::RequiresReplace]
+        );
+        let report = report.unwrap();
+        assert_eq!(report.replacements_planned, 1);
+        assert_eq!(report.replacements_not_asked, 0);
+        assert_eq!(drain(&calls), ["plan orders"]);
+
+        let outcome = run_plan_with_providers(&plan, &mut st, &ctx).await;
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.applied[0].action, Action::DeleteThenCreate);
+        assert_eq!(
+            drain(&calls),
+            [
+                "plan orders",
+                "destroy orders",
+                "plan orders",
+                "create orders"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replanned_replace_gets_its_own_plan_id() {
+        let (ctx, _) = provider(false);
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized("orders") }));
+
+        let (plan, _) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+        assert_ne!(plan.id, magma_plan::plan(&cfg, &st).unwrap().id);
+        assert_eq!(
+            plan.id,
+            magma_plan::plan_id(&plan.resource_changes, &st).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_attribute_stays_an_update() {
+        let (ctx, calls) = provider(false);
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized_encrypted("orders") }));
+
+        let (plan, report) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+        let orders = change(&plan, "orders");
+        assert_eq!(orders.action, Action::Update);
+        assert_eq!(orders.reasons, [ChangeReason::AttributeDrift]);
+        assert_eq!(report.unwrap().replacements_planned, 0);
+        assert_eq!(plan.id, magma_plan::plan(&cfg, &st).unwrap().id);
+        assert_eq!(drain(&calls), ["plan orders"], "the provider was asked");
+    }
+
+    #[tokio::test]
+    async fn only_updates_are_asked() {
+        let (ctx, calls) = provider(false);
+        let mut st = state(&["same", "gone"]);
+        let mut same = resized_encrypted("same");
+        same["instance_class"] = json!("small");
+        let cfg = config(json!({ "same": same, "fresh": resized("fresh") }));
+
+        let (plan, _) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+        assert_eq!(change(&plan, "same").action, Action::NoOp);
+        assert_eq!(change(&plan, "fresh").action, Action::Create);
+        assert_eq!(change(&plan, "gone").action, Action::Delete);
+        assert!(drain(&calls).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ignored_force_new_attribute_never_replaces() {
+        for declared in [Some(false), None] {
+            let (ctx, calls) = provider(false);
+            let mut st = state(&["orders"]);
+            let mut db = resized("orders");
+            if let Some(v) = declared {
+                db["storage_encrypted"] = json!(v);
+            }
+            db["lifecycle"] = json!({ "ignore_changes": ["storage_encrypted"] });
+            let cfg = config(json!({ "orders": db }));
+
+            let (plan, report) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+            assert_eq!(change(&plan, "orders").action, Action::Update);
+            assert_eq!(report.unwrap().replacements_not_asked, 0);
+            drain(&calls);
+
+            let outcome = run_plan_with_providers(&plan, &mut st, &ctx).await;
+            assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+            assert_eq!(drain(&calls), ["plan orders", "update orders"]);
+            let attrs = &st.resources[0].instances[0].attributes;
+            assert_eq!(attrs["storage_encrypted"], json!(true));
+            assert_eq!(attrs["instance_class"], json!("large"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_question_leaves_an_update_and_the_plan_succeeds() {
+        let (ctx, calls) = provider(true);
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized("orders") }));
+
+        let (plan, report) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+        assert_eq!(change(&plan, "orders").action, Action::Update);
+        let report = report.unwrap();
+        assert_eq!(report.replacements_planned, 0);
+        assert_eq!(report.replacements_not_asked, 1);
+        assert_eq!(drain(&calls), ["plan orders"]);
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_reference_is_not_asked_and_leaves_an_update() {
+        for reference in [
+            "${aws_db_instance.fresh.id}",
+            "prefix-${aws_db_instance.fresh.id}",
+        ] {
+            let (ctx, calls) = provider(false);
+            let mut st = state(&["orders"]);
+            let mut db = resized("orders");
+            db["kms_key_id"] = json!(reference);
+            let cfg = config(json!({ "orders": db, "fresh": resized("fresh") }));
+
+            let (plan, report) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+            assert_eq!(change(&plan, "orders").action, Action::Update);
+            assert_eq!(report.unwrap().replacements_not_asked, 1);
+            assert!(drain(&calls).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn references_are_resolved_for_the_question_and_stay_raw_in_the_plan() {
+        let (ctx, calls) = provider(false);
+        let mut st = state(&["orders", "source"]);
+        let mut source = resized_encrypted("source");
+        source["instance_class"] = json!("small");
+        let mut db = resized_encrypted("orders");
+        db["kms_key_id"] = json!("${aws_db_instance.source.kms_key_id}");
+        let cfg = config(json!({ "orders": db, "source": source }));
+
+        let (plan, _) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+
+        let orders = change(&plan, "orders");
+        assert_eq!(orders.action, Action::Update);
+        assert_eq!(
+            orders.after.as_ref().unwrap()["kms_key_id"],
+            json!("${aws_db_instance.source.kms_key_id}")
+        );
+        assert_eq!(drain(&calls), ["plan orders"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_context_the_plan_is_the_structural_one() {
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized("orders") }));
+
+        let (plan, report) = refresh_then_plan(&cfg, &mut st, None).await.unwrap();
+
+        assert!(report.is_none());
+        assert_eq!(change(&plan, "orders").action, Action::Update);
+        assert_eq!(plan.id, magma_plan::plan(&cfg, &st).unwrap().id);
+    }
+
+    #[tokio::test]
+    async fn refuse_stops_an_unplanned_replace_and_its_sibling_still_applies() {
+        let (ctx, calls) = provider(false);
+        let ctx = ctx.with_unplanned_replace(UnplannedReplace::Refuse);
+        let mut st = state(&["orders", "users"]);
+        let cfg = config(json!({
+            "orders": resized("orders"),
+            "users": resized_encrypted("users")
+        }));
+        let plan = magma_plan::plan(&cfg, &st).unwrap();
+
+        let refusal = apply_one(
+            change(&plan, "orders"),
+            None,
+            &mut NodeRecord::default(),
+            &mut Registry::new(&ctx),
+        )
+        .await;
+        assert!(
+            matches!(
+                &refusal,
+                Err(EngineError::UnplannedReplace { address, paths })
+                    if address == "aws_db_instance.orders" && paths == &["storage_encrypted"]
+            ),
+            "{refusal:?}"
+        );
+        drain(&calls);
+
+        let outcome = run_plan_with_providers(&plan, &mut st, &ctx).await;
+
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(outcome.applied[0].address.name, "users");
+        assert_eq!(outcome.failed.len(), 1);
+        let reason = &outcome.failed[0].reason;
+        assert!(
+            reason.contains("aws_db_instance.orders") && reason.contains("storage_encrypted"),
+            "{reason}"
+        );
+        let served = drain(&calls);
+        assert!(served.contains(&"update users".to_string()), "{served:?}");
+        assert!(
+            !served.iter().any(|c| c.starts_with("destroy")),
+            "{served:?}"
+        );
+        assert_eq!(st.resources.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refuse_lets_a_planned_replace_through() {
+        let (ctx, calls) = provider(false);
+        let ctx = ctx.with_unplanned_replace(UnplannedReplace::Refuse);
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized("orders") }));
+
+        let (plan, _) = refresh_then_plan(&cfg, &mut st, Some(&ctx)).await.unwrap();
+        let outcome = run_plan_with_providers(&plan, &mut st, &ctx).await;
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(drain(&calls).contains(&"create orders".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_unplanned_replace_is_allowed_by_default() {
+        let (ctx, calls) = provider(false);
+        assert_eq!(ctx.unplanned_replace, UnplannedReplace::Allow);
+        let mut st = state(&["orders"]);
+        let cfg = config(json!({ "orders": resized("orders") }));
+        let plan = magma_plan::plan(&cfg, &st).unwrap();
+
+        let outcome = run_plan_with_providers(&plan, &mut st, &ctx).await;
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(drain(&calls).contains(&"destroy orders".to_string()));
     }
 }
