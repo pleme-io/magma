@@ -44,6 +44,7 @@ members = [
     "magma-provider-api",
     "magma-provider-random",
     "magma-provider-alpaca",
+    "magma-provider-residue",
 ]
 
 [workspace.package]
@@ -113,6 +114,7 @@ magma-provider-registry = { path = "magma-provider-registry", version = "0.1.49"
 magma-provider-api      = { path = "magma-provider-api", version = "0.1.49" }
 magma-provider-random   = { path = "magma-provider-random", version = "0.1.49" }
 magma-provider-alpaca   = { path = "magma-provider-alpaca", version = "0.1.49" }
+magma-provider-residue  = { path = "magma-provider-residue", version = "0.1.49" }
 
 # ── Pleme-io primitives — crates.io, NOT git ──
 # A bare git dep makes this workspace structurally unpublishable: cargo

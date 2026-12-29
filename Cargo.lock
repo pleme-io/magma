@@ -2136,6 +2136,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "magma-provider-residue"
+version = "0.1.49"
+dependencies = [
+ "async-trait",
+ "base64",
+ "chrono",
+ "hex",
+ "hmac",
+ "magma-cty",
+ "magma-provider-api",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "magma-providers"
 version = "0.1.49"
 dependencies = [
