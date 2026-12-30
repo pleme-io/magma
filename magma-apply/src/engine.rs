@@ -45,6 +45,8 @@ mod late_reads;
 mod lookup_fixture;
 mod plan_reads;
 #[cfg(test)]
+mod recording;
+#[cfg(test)]
 mod stopping;
 
 use crate::checkpoint::CheckpointSink;
@@ -99,6 +101,8 @@ pub enum EngineError {
     PartNotReady(String, String),
     #[error("not applied: data source {0} waits for {1}, which is not applied yet")]
     DataNotReady(String, String),
+    #[error("not sent: it could not be written down first: {0}")]
+    NotRecorded(String),
     #[error("locate provider {0:?}: {1}")]
     Locate(String, String),
     #[error("spawn provider {0:?}: {1}")]
@@ -1614,9 +1618,34 @@ pub async fn run_plan_with_providers_resumable(
             } else {
                 None
             };
+            let intent = checkpoint
+                .filter(|_| crate::intent::sends_a_create(change.action))
+                .map(|sink| (sink, crate::intent::Intent::of(&change.address, state)));
+            if let Some((sink, intent)) = &intent {
+                if let Err(e) = sink.sending(intent).await {
+                    stats.nodes_failed += 1;
+                    stats.checkpoint_failures += 1;
+                    failed.push(mkfail(change, EngineError::NotRecorded(e.to_string())));
+                    checkpoint_failed = true;
+                    out_of_quantum = true;
+                    break 'waves;
+                }
+            }
             let mut rec = NodeRecord::default();
             let outcome = apply_one(&resolved, adoption.as_ref(), &mut rec, &mut registry).await;
             rec.commit(state);
+            let answer = if outcome.is_ok() {
+                crate::intent::Answer::Made
+            } else if rec.unanswered {
+                crate::intent::Answer::Unknown
+            } else if intent
+                .as_ref()
+                .is_some_and(|(_, i)| i.is_answered_by(state))
+            {
+                crate::intent::Answer::Made
+            } else {
+                crate::intent::Answer::NotMade
+            };
             stats.pacer_wait_ms_total = stats.pacer_wait_ms_total.saturating_add(rec.pacer_wait_ms);
             stats.node_rpc_ms_total = stats.node_rpc_ms_total.saturating_add(rec.rpc_ms);
             stats.node_rpc_ms_max = stats.node_rpc_ms_max.max(rec.rpc_ms);
@@ -1658,6 +1687,19 @@ pub async fn run_plan_with_providers_resumable(
                     // what let a 17/0 cycle read as "nothing to do".
                     stats.nodes_failed += 1;
                     failed.push(mkfail(change, e));
+                }
+            }
+            if let Some((sink, intent)) = &intent {
+                if let Err(e) = sink.answered(intent, answer, state, &cursor).await {
+                    tracing::error!(
+                        address = %change.address,
+                        error = %e,
+                        "magma apply: the answer to a create could not be saved; stopping this cycle"
+                    );
+                    stats.checkpoint_failures += 1;
+                    checkpoint_failed = true;
+                    out_of_quantum = true;
+                    break 'waves;
                 }
             }
         }
@@ -2598,6 +2640,26 @@ pub async fn refresh_then_plan(
     Ok((plan, report))
 }
 
+pub async fn settle_intents(
+    cfg: &magma_config::Config,
+    state: &mut State,
+    ctx: &ApplyContext,
+    finder: &dyn crate::intent::PartFinder,
+    open: &[crate::intent::Intent],
+) -> crate::intent::Settlement {
+    let env = crate::import_prepass::ConfiguredImportEnvironment::new(ctx);
+    crate::intent::settle(&env, finder, cfg, &ctx.variables, state, open).await
+}
+
+pub(crate) fn unresolved_after(
+    attrs: &mut serde_json::Value,
+    known: &HashMap<String, serde_json::Value>,
+) -> Option<String> {
+    let mut unresolved = Vec::new();
+    resolve_refs(attrs, known, &mut unresolved);
+    unresolved.into_iter().next().map(|u| u.reference)
+}
+
 async fn plan_required_replacements(
     plan: &mut Plan,
     known: &HashMap<String, serde_json::Value>,
@@ -3180,6 +3242,7 @@ pub(crate) struct NodeRecord {
     ops: Vec<StateOp>,
     /// Time blocked in the rate limiter before this node's RPCs.
     pacer_wait_ms: u64,
+    unanswered: bool,
     /// Time inside this node's provider RPCs, excluding pacer wait.
     rpc_ms: u64,
 }
@@ -3808,6 +3871,12 @@ fn record_partial_apply(
     implied: &CtyType,
     schema_version: u64,
 ) -> bool {
+    rec.unanswered |= matches!(
+        err,
+        ProviderError::Transport(_)
+            | ProviderError::Deadline { .. }
+            | ProviderError::Unresponsive { .. }
+    );
     let ProviderError::PartiallyApplied { state, .. } = err else {
         return false;
     };

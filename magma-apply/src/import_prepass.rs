@@ -892,7 +892,7 @@ fn state_contains(state: &State, address: &ResourceAddress) -> bool {
     state.resources.iter().any(|r| r.address == *address)
 }
 
-fn adoptable<'i>(
+pub(crate) fn adoptable<'i>(
     target_address: &ResourceAddress,
     instances: &'i [ImportedInstance],
 ) -> Option<&'i ImportedInstance> {
@@ -921,7 +921,7 @@ fn adoptable<'i>(
 /// indistinguishable from real deletion drift, and the row is dropped.
 /// An import that reaches the right account and then forgets which one
 /// it was is a delayed version of the same wrong-account failure.
-fn absorb(
+pub(crate) fn absorb(
     state: &mut State,
     target_address: &ResourceAddress,
     chosen: &ImportedInstance,

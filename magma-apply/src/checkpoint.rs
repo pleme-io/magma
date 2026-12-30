@@ -66,6 +66,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::cursor::ApplyCursor;
+use crate::intent::{Answer, Intent};
 
 /// A checkpoint could not be made durable.
 ///
@@ -101,6 +102,20 @@ pub trait CheckpointSink: Send + Sync {
     /// keeping: a read costs a rate-limiter token, so losing one is a second of
     /// prologue the next cycle has to re-pay.
     async fn checkpoint(&self, state: &State, cursor: &ApplyCursor) -> Result<(), CheckpointError>;
+
+    async fn sending(&self, _intent: &Intent) -> Result<(), CheckpointError> {
+        Ok(())
+    }
+
+    async fn answered(
+        &self,
+        _intent: &Intent,
+        _answer: Answer,
+        _state: &State,
+        _cursor: &ApplyCursor,
+    ) -> Result<(), CheckpointError> {
+        Ok(())
+    }
 }
 
 /// Discards checkpoints.

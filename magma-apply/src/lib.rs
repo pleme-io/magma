@@ -75,6 +75,7 @@ pub mod cursor;
 pub mod engine;
 pub mod guard;
 pub mod import_prepass;
+pub mod intent;
 pub mod natural_id;
 pub mod provider_pool;
 pub mod shigoto_jobs;
