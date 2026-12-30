@@ -4,6 +4,7 @@ use magma_config::Config;
 use magma_types::{Action, Plan, ResourceAddress, ResourceChange, ResourceKind, State};
 use serde_json::Value;
 
+use super::late_reads::referred;
 use super::{ApplyContext, RefreshReport, Registry, read_data_source_one, resolve_change};
 
 pub(super) async fn read_data(
@@ -83,21 +84,14 @@ fn is_settled(
     plan: &Plan,
     reads: &HashMap<ResourceAddress, Value>,
 ) -> bool {
-    let referred = change
-        .after
-        .iter()
-        .flat_map(magma_config::collect_refs)
-        .filter_map(|r| magma_types::ref_address(&r));
-    referred
-        .chain(change.meta.depends_on.iter().cloned())
-        .all(|address| {
-            reads.contains_key(&address)
-                || plan
-                    .resource_changes
-                    .iter()
-                    .filter(|c| c.address == address)
-                    .all(|c| c.action == Action::NoOp)
-        })
+    referred(change).iter().all(|address| {
+        reads.contains_key(address)
+            || plan
+                .resource_changes
+                .iter()
+                .filter(|c| c.address == *address)
+                .all(|c| c.action == Action::NoOp)
+    })
 }
 
 #[cfg(test)]

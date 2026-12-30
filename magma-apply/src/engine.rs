@@ -40,6 +40,9 @@ use samba::LeakyBucket;
 /// owns the type its callers pass back in.
 pub use samba::LeakyBucket as Pacer;
 
+mod late_reads;
+#[cfg(test)]
+mod lookup_fixture;
 mod plan_reads;
 
 use crate::checkpoint::CheckpointSink;
@@ -89,6 +92,8 @@ macro_rules! rpc_retry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("not applied: data source {0} waits for {1}, which is not applied yet")]
+    DataNotReady(String, String),
     #[error("locate provider {0:?}: {1}")]
     Locate(String, String),
     #[error("spawn provider {0:?}: {1}")]
@@ -1213,7 +1218,13 @@ pub async fn run_plan_with_providers_resumable(
     // managed pass below. (Data sources are not graph-ordered — they have no
     // computed deps on managed resources; ref_target deliberately returns None
     // for them.)
-    for change in &datas {
+    let pending: Vec<&ResourceChange> = cursor.frontier(reals.iter().copied());
+    let late = late_reads::late(&datas, &pending);
+    let mut late_unread: HashSet<ResourceAddress> = late.keys().cloned().collect();
+    for change in &late_reads::in_reading_order(&datas) {
+        if late.contains_key(&change.address) {
+            continue;
+        }
         // REACTION C — an ORPHANED data source (in state/`before` but ABSENT
         // from the rendered config, so the plan gave it `Delete`/`Forget`) is
         // FORGOTTEN, never re-read. A data source is definitionally a *cache of
@@ -1362,15 +1373,16 @@ pub async fn run_plan_with_providers_resumable(
     // something at this address. Dropping a real change because an older,
     // different change to the same resource was recorded would be a silent
     // no-op reported as success.
-    let pending: Vec<&ResourceChange> = cursor.frontier(reals.iter().copied());
-
     let by_key: HashMap<ResourceAddress, &ResourceChange> =
         pending.iter().map(|c| (c.address.clone(), *c)).collect();
 
     // Edges from BOTH interpolation references and declared `depends_on`
     // — see `build_change_graph`, which the structural engine in `lib.rs`
     // shares so the two can never diverge again.
-    let graph = build_change_graph(&pending);
+    let mut graph = build_change_graph(&pending);
+    for (dependent, dependency) in late_reads::edges(&pending, &late) {
+        graph.depend(dependent, dependency);
+    }
 
     // Topological waves, kept AS WAVES rather than flattened. Iterating
     // wave-major then within-wave visits addresses in exactly the order the
@@ -1453,7 +1465,74 @@ pub async fn run_plan_with_providers_resumable(
                     continue;
                 }
             }
+            let mut unanswered = None;
+            for data in late_reads::needed_by(change, &late) {
+                if !late_unread.contains(&data.address) {
+                    continue;
+                }
+                if past_deadline(deadline) {
+                    out_of_quantum = true;
+                    break 'waves;
+                }
+                let settled = |a: &ResourceAddress| {
+                    !late_unread.contains(a) && by_key.get(a).is_none_or(|c| cursor.covers(c))
+                };
+                let cached = cursor.data_result(&data.address).cloned();
+                let read = if let Some(blocker) =
+                    late_reads::referred(data).into_iter().find(|a| !settled(a))
+                {
+                    Err(EngineError::DataNotReady(
+                        data.address.to_string(),
+                        blocker.to_string(),
+                    ))
+                } else if let Some(answer) = cached {
+                    stats.data_reads_cached += 1;
+                    Ok(answer)
+                } else {
+                    let (resolved, unresolved) = resolve_change(data, &state_map);
+                    warn_unresolved(&unresolved);
+                    stats.data_reads_performed += 1;
+                    read_data_source_one(&resolved, &mut registry).await
+                };
+                let answer = match read {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        unanswered = Some(e);
+                        break;
+                    }
+                };
+                sm_insert_data(&mut state_map, &data.address, &answer);
+                late_unread.remove(&data.address);
+                let recorded = record_data_read(
+                    &mut cursor,
+                    &data.address,
+                    &answer,
+                    state,
+                    checkpoint,
+                    &mut stats,
+                )
+                .await;
+                if recorded.advanced() {
+                    progressed.push(data.address.clone());
+                }
+                applied.push(AppliedChange {
+                    address: data.address.clone(),
+                    action: data.action,
+                    before: None,
+                    after: Some(answer),
+                });
+                if recorded == Recorded::Undurable {
+                    checkpoint_failed = true;
+                    out_of_quantum = true;
+                    break 'waves;
+                }
+            }
             stats.nodes_attempted += 1;
+            if let Some(e) = unanswered {
+                stats.nodes_failed += 1;
+                failed.push(mkfail(change, e));
+                continue;
+            }
             // Substitute ${ref}s against everything applied so far — including,
             // on a resumed cycle, everything earlier cycles wrote into `state`.
             let (resolved, unresolved) = resolve_change(change, &state_map);
