@@ -67,7 +67,7 @@
 //! See the `BUG 3`–`BUG 8` regression tests below for the exact
 //! confirmed-real before/after shapes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use magma_attest::hash_plan_inputs;
@@ -256,6 +256,14 @@ pub fn plan_id(changes: &[ResourceChange], state: &State) -> Result<PlanId, Plan
 }
 
 pub fn plan(config: &Config, state: &State) -> Result<Plan, PlanError> {
+    plan_with_reads(config, state, &HashMap::new())
+}
+
+pub fn plan_with_reads(
+    config: &Config,
+    state: &State,
+    reads: &HashMap<ResourceAddress, serde_json::Value>,
+) -> Result<Plan, PlanError> {
     // Compliance gate — default-on, unbypassable (every architecture's
     // Ruby DSL choice converges here). Refuse to compute a plan at all
     // if the config violates the configured baseline (world-open
@@ -367,7 +375,10 @@ pub fn plan(config: &Config, state: &State) -> Result<Plan, PlanError> {
     // it against already-applied state before diffing) — comparing the
     // literal string to the concrete value already in state made every
     // resource with a cross-reference unconditionally report drift.
-    let state_map = config.resolution_map(state)?;
+    let mut state_map = config.resolution_map(state)?;
+    for (address, answer) in reads {
+        magma_config::insert_into_resolution_map(&mut state_map, address, answer);
+    }
 
     // Update: in both. Compare only the CONFIG-DECLARED attribute set.
     // `before` (state) is the full provider-schema-shaped attribute set,

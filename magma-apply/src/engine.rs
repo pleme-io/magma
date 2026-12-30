@@ -40,6 +40,8 @@ use samba::LeakyBucket;
 /// owns the type its callers pass back in.
 pub use samba::LeakyBucket as Pacer;
 
+mod plan_reads;
+
 use crate::checkpoint::CheckpointSink;
 use crate::cursor::{ApplyCursor, CycleOutcome, CycleStats, Progress, Quantum, Resume};
 use crate::{AppliedChange, ApplyOutcome, FailedChange, insert_resource, remove_resource};
@@ -173,6 +175,13 @@ pub enum UnplannedReplace {
     Refuse,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DataAtPlan {
+    #[default]
+    Read,
+    Skip,
+}
+
 /// Build a crash-aware [`EngineError`] from a failed provider RPC. ONE
 /// place all six provider RPC kinds (get_schema, configure, plan, apply,
 /// read_data_source, import) funnel their transport failures through, so
@@ -273,6 +282,7 @@ pub struct ApplyContext {
     pub rpc_guard: Option<Arc<crate::guard::RpcGuard>>,
     pub variables: BTreeMap<String, serde_json::Value>,
     pub unplanned_replace: UnplannedReplace,
+    pub data_at_plan: DataAtPlan,
 }
 
 /// Default mutation pace: 1 request/second — GitHub's documented minimum
@@ -362,7 +372,14 @@ impl ApplyContext {
             rpc_guard: None,
             variables: BTreeMap::new(),
             unplanned_replace: UnplannedReplace::default(),
+            data_at_plan: DataAtPlan::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_data_at_plan(mut self, policy: DataAtPlan) -> Self {
+        self.data_at_plan = policy;
+        self
     }
 
     #[must_use]
@@ -1862,6 +1879,8 @@ pub struct RefreshReport {
     pub suppressed_mass_drop: usize,
     pub replacements_planned: usize,
     pub replacements_not_asked: usize,
+    pub data_read: usize,
+    pub data_unread: usize,
 }
 
 impl RefreshReport {
@@ -2426,12 +2445,21 @@ pub async fn refresh_then_plan(
         magma_types::Observation::unrefreshed,
         RefreshReport::observation,
     );
-    let mut plan = magma_plan::plan(cfg, state)?
+    let reads = match (ctx, report.as_mut()) {
+        (Some(ctx), Some(report)) if ctx.data_at_plan == DataAtPlan::Read => {
+            plan_reads::read_data(cfg, state, ctx, report).await?
+        }
+        _ => HashMap::new(),
+    };
+    let mut plan = magma_plan::plan_with_reads(cfg, state, &reads)?
         .with_observation(observation)
         .with_probe_refusals(probe_refusals);
     if let (Some(ctx), Some(report)) = (ctx, report.as_mut()) {
         let mut known = cfg.resolution_map(state)?;
         magma_config::insert_variables_into_resolution_map(&mut known, &ctx.variables);
+        for (address, answer) in &reads {
+            magma_config::insert_into_resolution_map(&mut known, address, answer);
+        }
         plan_required_replacements(&mut plan, &known, ctx, report).await;
         if report.replacements_planned > 0 {
             plan.id = magma_plan::plan_id(&plan.resource_changes, state)?;
