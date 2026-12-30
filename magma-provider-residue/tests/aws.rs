@@ -65,7 +65,8 @@ impl Respond for Cloud {
                 one.1 = "DELETE_IN_PROGRESS";
             }
             _ => {
-                return ResponseTemplate::new(400).set_body_json(json!({"__type": "InvalidAction"}));
+                return ResponseTemplate::new(400)
+                    .set_body_json(json!({"__type": "InvalidAction"}));
             }
         }
         self.1.lock().unwrap().push(target);
@@ -173,4 +174,59 @@ async fn an_aws_entry_that_is_half_declared_or_not_allowed_is_not_made() {
     d["role_arn"] = json!(null);
     let e = full(&ty, &d);
     assert!(p.apply_resource_change(ENTRY, &null, &e, &e).await.is_err());
+}
+
+#[tokio::test]
+async fn a_refusal_ends_the_removal_at_once_and_a_list_of_many_pages_is_never_read_as_whole() {
+    for (says, code, want) in [
+        (
+            json!({"__type": "com.amazonaws#AccessDeniedException"}),
+            400,
+            "403",
+        ),
+        (json!({"arns": [], "nextToken": "more"}), 200, "more pages"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/sts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"AssumeRoleWithWebIdentityResponse": {"AssumeRoleWithWebIdentityResult": {"Credentials": {"AccessKeyId": "ASIA1", "SecretAccessKey": "s", "SessionToken": "t"}}}})))
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::path("/"))
+            .respond_with(ResponseTemplate::new(code).set_body_json(says))
+            .mount(&server)
+            .await;
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "pod-token").unwrap();
+        let mut p = ResidueProvider::default();
+        let config =
+            json!({"token_file": token.path(), "sts_endpoint": format!("{}/sts", server.uri())});
+        p.configure(&full(&schema().provider_config, &config), "1")
+            .await
+            .unwrap();
+        let ty = schema().resource(ENTRY).cloned().unwrap();
+        let null = DynamicValue::marshal(&CtyValue::Null, &ty).unwrap();
+        let mut e = entry(
+            &server.uri(),
+            "ACTIVE",
+            "Ecs.Retire",
+            r#"{"one":"{found}"}"#,
+        );
+        e["wait_seconds"] = json!(60);
+        let e = full(&ty, &e);
+        let gone = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            p.apply_resource_change(ENTRY, &e, &null, &null),
+        );
+        let why = format!(
+            "{:?}",
+            gone.await
+                .expect("it waits for what will not change")
+                .err()
+                .expect(want)
+        );
+        assert!(
+            why.contains(want) && !why.contains("not proven gone"),
+            "{why}"
+        );
+    }
 }
