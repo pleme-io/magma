@@ -103,6 +103,8 @@ fn immutable_field_of(dv: &Option<tfplugin6::DynamicValue>) -> Option<String> {
 #[derive(Default)]
 struct MockProvider;
 
+static STOPPED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 #[tonic::async_trait]
 impl Provider for MockProvider {
     async fn get_metadata(
@@ -362,6 +364,21 @@ impl Provider for MockProvider {
         // (★★ UNREPRESENTABILITY Tier ⊥).
         if matches!(r.type_name.as_str(), "mock_resource" | "github_repository") {
             if let Some(name) = mock_resource_name_of(&r.planned_state) {
+                if name.contains("slow-create") {
+                    STOPPED.notified().await;
+                    return Ok(Response::new(tfplugin6::apply_resource_change::Response {
+                        new_state: r.planned_state,
+                        private: vec![],
+                        diagnostics: vec![tfplugin6::Diagnostic {
+                            severity: tfplugin6::diagnostic::Severity::Error as i32,
+                            summary: "waiting for the resource".into(),
+                            detail: "context canceled".into(),
+                            attribute: None,
+                        }],
+                        legacy_type_system: false,
+                        new_identity: None,
+                    }));
+                }
                 if name.contains("boom") {
                     return Ok(Response::new(tfplugin6::apply_resource_change::Response {
                         new_state: None,
@@ -686,6 +703,7 @@ impl Provider for MockProvider {
         &self,
         _req: Request<tfplugin6::stop_provider::Request>,
     ) -> Result<Response<tfplugin6::stop_provider::Response>, Status> {
+        STOPPED.notify_one();
         Ok(Response::new(tfplugin6::stop_provider::Response {
             error: String::new(),
         }))

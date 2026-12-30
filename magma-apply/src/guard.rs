@@ -406,6 +406,10 @@ impl GuardedProvider {
 
 #[async_trait::async_trait]
 impl Provider for GuardedProvider {
+    fn stopper(&self) -> Option<Arc<dyn magma_plugin::provider::ProviderStop>> {
+        self.inner.stopper()
+    }
+
     async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError> {
         let Self { inner, meta } = self;
         meta.run(RpcClass::Dial, "get_schema", "", inner.get_schema())

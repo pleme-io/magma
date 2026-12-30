@@ -193,6 +193,8 @@ pub enum ProviderError {
         op: String,
         cause: UnresponsiveCause,
     },
+    #[error("not sent: {0} came after the request to stop")]
+    NotSent(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -261,7 +263,8 @@ pub fn is_retryable(e: &ProviderError) -> bool {
         ProviderError::Deadline { rpc, .. } => *rpc != "ApplyResourceChange",
         ProviderError::NoNewState
         | ProviderError::Schema(_)
-        | ProviderError::Unresponsive { .. } => false,
+        | ProviderError::Unresponsive { .. }
+        | ProviderError::NotSent(_) => false,
     }
 }
 
@@ -271,6 +274,11 @@ fn fmt_diags(diags: &[Diag]) -> String {
         .map(|d| format!("{}: {}", d.summary, d.detail))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[async_trait::async_trait]
+pub trait ProviderStop: Send + Sync {
+    async fn stop(&self) -> Result<(), ProviderError>;
 }
 
 /// A provider: the 8 operations magma performs against one, over
@@ -311,6 +319,10 @@ fn fmt_diags(diags: &[Diag]) -> String {
 /// place that establishes it.
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
+    fn stopper(&self) -> Option<std::sync::Arc<dyn ProviderStop>> {
+        None
+    }
+
     /// The provider's schema, reduced to implied cty types.
     async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError>;
 

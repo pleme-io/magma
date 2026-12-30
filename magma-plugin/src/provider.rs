@@ -33,6 +33,7 @@ use crate::schema;
 type Client5 = tfplugin5::provider_client::ProviderClient<H2Channel>;
 type Client6 = tfplugin6::provider_client::ProviderClient<H2Channel>;
 
+#[derive(Clone)]
 enum Client {
     V5(Client5),
     V6(Client6),
@@ -202,9 +203,38 @@ pub async fn bounded<T>(
 /// Re-exported unchanged, so every `magma_plugin::provider::<T>` path
 /// still resolves. Relocation, not redesign.
 pub use magma_provider_api::{
-    Diag, PlannedChange, Provider, ProviderError, ProviderSchema, Severity, UnresponsiveCause,
-    is_retryable,
+    Diag, PlannedChange, Provider, ProviderError, ProviderSchema, ProviderStop, Severity,
+    UnresponsiveCause, is_retryable,
 };
+
+struct ConnStop(Client);
+
+#[async_trait::async_trait]
+impl ProviderStop for ConnStop {
+    async fn stop(&self) -> Result<(), ProviderError> {
+        let refused = match self.0.clone() {
+            Client::V6(mut c) => {
+                c.stop_provider(tfplugin6::stop_provider::Request {})
+                    .await
+                    .map_err(transport)?
+                    .into_inner()
+                    .error
+            }
+            Client::V5(mut c) => {
+                c.stop(tfplugin5::stop::Request {})
+                    .await
+                    .map_err(transport)?
+                    .into_inner()
+                    .error
+            }
+        };
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(ProviderError::Transport(refused))
+        }
+    }
+}
 
 impl ProviderConn {
     /// Wrap a dialed channel, selecting the client by the handshake's
@@ -1162,6 +1192,10 @@ mod tests {
 /// stops existing, this stops compiling.
 #[async_trait::async_trait]
 impl Provider for ProviderConn {
+    fn stopper(&self) -> Option<std::sync::Arc<dyn ProviderStop>> {
+        Some(std::sync::Arc::new(ConnStop(self.client.clone())))
+    }
+
     async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError> {
         ProviderConn::get_schema(self).await
     }

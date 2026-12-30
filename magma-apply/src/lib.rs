@@ -78,6 +78,7 @@ pub mod import_prepass;
 pub mod natural_id;
 pub mod provider_pool;
 pub mod shigoto_jobs;
+pub mod stop;
 
 pub use checkpoint::{CheckpointError, CheckpointSink, MemoryCheckpointSink, NullCheckpointSink};
 

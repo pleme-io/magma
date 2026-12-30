@@ -4,12 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use magma_config::Config;
 use magma_cty::{CtyType, DynamicValue};
-use magma_plugin::provider::{PlannedChange, Provider, ProviderError, ProviderSchema};
+use magma_plugin::provider::{
+    Diag, PlannedChange, Provider, ProviderError, ProviderSchema, ProviderStop, Severity,
+};
 use magma_types::{
     Action, InstanceStatus, ModulePath, Plan, ResourceAddress, ResourceKind, ResourceTypeId, State,
     StateInstance, StateResource,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::engine::{
     ApplyContext, DialRequest, EngineError, InProcessTransport, LiveProvider, ProviderFactory,
@@ -44,6 +47,21 @@ fn schema() -> ProviderSchema {
 
 struct Lookups {
     asked: Asked,
+    stopped: Arc<Notify>,
+}
+
+struct Halt {
+    asked: Asked,
+    stopped: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl ProviderStop for Halt {
+    async fn stop(&self) -> Result<(), ProviderError> {
+        self.asked.lock().unwrap().push("stop".to_string());
+        self.stopped.notify_one();
+        Ok(())
+    }
 }
 
 impl Lookups {
@@ -54,6 +72,12 @@ impl Lookups {
 
 #[async_trait::async_trait]
 impl Provider for Lookups {
+    fn stopper(&self) -> Option<Arc<dyn ProviderStop>> {
+        Some(Arc::new(Halt {
+            asked: Arc::clone(&self.asked),
+            stopped: Arc::clone(&self.stopped),
+        }))
+    }
     async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError> {
         Ok(schema())
     }
@@ -87,7 +111,19 @@ impl Provider for Lookups {
             return Err(ProviderError::Transport("refused".into()));
         }
         row["id"] = json!(format!("id-{name}"));
-        Ok(DynamicValue::from_json(&row, &thing()).unwrap())
+        let made = DynamicValue::from_json(&row, &thing()).unwrap();
+        if policy == "slow" {
+            self.stopped.notified().await;
+            return Err(ProviderError::PartiallyApplied {
+                diags: vec![Diag {
+                    severity: Severity::Error,
+                    summary: "waiting".into(),
+                    detail: "context canceled".into(),
+                }],
+                state: Box::new(made),
+            });
+        }
+        Ok(made)
     }
     async fn read_resource(
         &mut self,
@@ -138,6 +174,7 @@ impl ProviderFactory for LookupsFactory {
             transport: Box::new(InProcessTransport),
             conn: Box::new(Lookups {
                 asked: Arc::clone(&self.asked),
+                stopped: Arc::default(),
             }),
             schema: schema(),
             abandoned: None,

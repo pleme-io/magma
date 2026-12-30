@@ -433,6 +433,10 @@ impl Drop for Leased {
 
 #[async_trait::async_trait]
 impl Provider for Leased {
+    fn stopper(&self) -> Option<Arc<dyn magma_plugin::provider::ProviderStop>> {
+        self.slot.as_ref().and_then(|s| s.conn.stopper())
+    }
+
     async fn get_schema(&mut self) -> Result<ProviderSchema, ProviderError> {
         self.conn()?.get_schema().await
     }

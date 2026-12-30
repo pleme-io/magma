@@ -44,9 +44,12 @@ mod late_reads;
 #[cfg(test)]
 mod lookup_fixture;
 mod plan_reads;
+#[cfg(test)]
+mod stopping;
 
 use crate::checkpoint::CheckpointSink;
 use crate::cursor::{ApplyCursor, CycleOutcome, CycleStats, Progress, Quantum, Resume};
+use crate::stop::{StopSignal, StoppingProvider};
 use crate::{AppliedChange, ApplyOutcome, FailedChange, insert_resource, remove_resource};
 
 /// Retry an async provider RPC with exponential backoff on transient errors
@@ -92,6 +95,8 @@ macro_rules! rpc_retry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("not applied: {0} waits for {1}, which is not applied yet")]
+    PartNotReady(String, String),
     #[error("not applied: data source {0} waits for {1}, which is not applied yet")]
     DataNotReady(String, String),
     #[error("locate provider {0:?}: {1}")]
@@ -288,6 +293,8 @@ pub struct ApplyContext {
     pub variables: BTreeMap<String, serde_json::Value>,
     pub unplanned_replace: UnplannedReplace,
     pub data_at_plan: DataAtPlan,
+    pub stop: Option<StopSignal>,
+    pub stop_reply: std::time::Duration,
 }
 
 /// Default mutation pace: 1 request/second — GitHub's documented minimum
@@ -378,7 +385,21 @@ impl ApplyContext {
             variables: BTreeMap::new(),
             unplanned_replace: UnplannedReplace::default(),
             data_at_plan: DataAtPlan::default(),
+            stop: None,
+            stop_reply: crate::stop::DEFAULT_STOP_REPLY,
         }
+    }
+
+    #[must_use]
+    pub fn with_stop(mut self, signal: StopSignal, reply: std::time::Duration) -> Self {
+        self.stop = Some(signal);
+        self.stop_reply = reply;
+        self
+    }
+
+    #[must_use]
+    pub fn stop_raised(&self) -> bool {
+        self.stop.as_ref().is_some_and(StopSignal::is_raised)
     }
 
     #[must_use]
@@ -1020,7 +1041,11 @@ impl<'a> Registry<'a> {
     }
 
     async fn spawn(&self, instance: &ProviderInstance) -> Result<LiveProvider, EngineError> {
-        dial_configured_provider(self.ctx, instance).await
+        let mut lp = dial_configured_provider(self.ctx, instance).await?;
+        if let Some(signal) = self.ctx.stop.clone() {
+            lp.conn = Box::new(StoppingProvider::new(lp.conn, signal, self.ctx.stop_reply));
+        }
+        Ok(lp)
     }
 }
 
@@ -1297,7 +1322,7 @@ pub async fn run_plan_with_providers_resumable(
         // skipped entirely: the resolution map is incomplete, and substituting
         // references against a half-populated map would apply *wrong values*,
         // not merely fewer of them.
-        if past_deadline(deadline) {
+        if halted(ctx, deadline) {
             prologue_exhausted = true;
             break;
         }
@@ -1426,7 +1451,7 @@ pub async fn run_plan_with_providers_resumable(
             // the window in which a create commits provider-side without being
             // recorded, which is the one hazard chunking is supposed to
             // shrink.
-            if past_deadline(deadline) {
+            if halted(ctx, deadline) {
                 out_of_quantum = true;
                 break 'waves;
             }
@@ -1470,7 +1495,7 @@ pub async fn run_plan_with_providers_resumable(
                 if !late_unread.contains(&data.address) {
                     continue;
                 }
-                if past_deadline(deadline) {
+                if halted(ctx, deadline) {
                     out_of_quantum = true;
                     break 'waves;
                 }
@@ -1527,6 +1552,21 @@ pub async fn run_plan_with_providers_resumable(
                     break 'waves;
                 }
             }
+            if ctx.stop_raised() {
+                out_of_quantum = true;
+                break 'waves;
+            }
+            let blocker = late_reads::referred(change).into_iter().find(|a| {
+                change.action != Action::Delete
+                    && *a != change.address
+                    && by_key
+                        .get(a)
+                        .is_some_and(|c| makes_a_new_part(c.action) && !cursor.covers(c))
+            });
+            let unanswered = unanswered.or_else(|| {
+                blocker
+                    .map(|b| EngineError::PartNotReady(change.address.to_string(), b.to_string()))
+            });
             stats.nodes_attempted += 1;
             if let Some(e) = unanswered {
                 stats.nodes_failed += 1;
@@ -1718,6 +1758,17 @@ pub async fn run_plan_with_providers_resumable(
 
 /// True once the cycle's quantum has elapsed. `None` = unbounded, which is
 /// what the run-to-completion wrapper passes.
+fn makes_a_new_part(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Create | Action::DeleteThenCreate | Action::CreateThenDelete
+    )
+}
+
+fn halted(ctx: &ApplyContext, deadline: Option<Instant>) -> bool {
+    ctx.stop_raised() || past_deadline(deadline)
+}
+
 fn past_deadline(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
